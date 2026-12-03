@@ -79,7 +79,9 @@ the second is player 2. Hotkeys and rebinding: [docs/running.md](docs/running.md
 ## Status and known issues
 
 - Matches (TUSSLE, 1–2 players), the front end, goal replays and the attract demo work.
-- Not fully tested yet: LEAGUE mode, memory card save and load, analog mode.
+- LEAGUE mode works (a match played and the league moved on to the next one), and so
+  do memory card save and load. Both were tested by hand.
+- Not tested yet: analog mode.
 - No rumble.
 - A small self-modifying part of the front end's memory-card code runs on the
   interpreter (it is slower there, not wrong).
