@@ -1,0 +1,23 @@
+format_version = 6
+id = "dbz.enhancement.widescreen"
+version = "1.0.0"
+name = "Widescreen"
+author = "DeadBallZoneRecomp"
+description = "16:9 widescreen during matches (native-wide rendering). Front-end menus stay 4:3."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00658"
+
+[[feature]]
+id = "widescreen"
+name = "Widescreen 16:9"
+description = "On by default. Shows more of the arena on both sides during matches; menus and loading screens stay 4:3. Turn off for the original 4:3 picture."
+group = "Visual"
+default_enabled = true
+channel = "experimental"
+
+[[plugin]]
+feature = "widescreen"
+id = "dbz.widescreen"

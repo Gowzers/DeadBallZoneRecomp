@@ -1,0 +1,356 @@
+From 5fe820cedaf6ad2b51872896b635b235bc02f7ca Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 11/11] Mod API: psx_mod_set_native_scene_predicate (native 4:3
+ veto)
+
+Expose the existing internal native-scene veto to title plugins: a
+nonzero result presents the frame at native 4:3 (no native-wide draw
+offset or widened draw area), overriding every wide classification.
+Presentation only; the cull envelope keeps the configured margin.
+Cleared at every session start like the world-scene predicate.
+
+The live result governs drawing. A double-buffered title shows a buffer
+drawn earlier, so the presenter uses the veto that buffer was drawn
+under: each GP0 fill/draw command notes the live veto for the current
+draw-area origin, and gpu_ws_present_native_43_displayed() /
+ws_native_wide_presented() look up the display origin (main.cpp present
+and headless capture). Without this a veto that starts or ends shows a
+wide frame cropped to 4:3 or a 4:3 frame with stale reveal margins.
+
+Test: ws_world_scene_test covers the public setter (veto, cull margin
+kept, defer, unregister) and the displayed-buffer latch (drawn vs
+classified, frames kept without drawing, re-register clears).
+---
+ docs/MOD_PACKAGES.md                |  1 +
+ runtime/include/gpu.h               |  4 ++
+ runtime/include/mod_plugins.h       | 18 +++++++
+ runtime/src/gpu.c                   | 78 +++++++++++++++++++++++++++--
+ runtime/src/main.cpp                | 16 +++---
+ runtime/tests/test_ws_world_scene.c | 38 +++++++++++++-
+ 6 files changed, 144 insertions(+), 11 deletions(-)
+
+diff --git a/docs/MOD_PACKAGES.md b/docs/MOD_PACKAGES.md
+index d30e4319..6b31219e 100644
+--- a/docs/MOD_PACKAGES.md
++++ b/docs/MOD_PACKAGES.md
+@@ -653,6 +653,7 @@ defensive, for the state listed here.
+ |---|---|---|---|
+ | Fit / capped adaptive aspect | `psx_mod_set_adaptive_display_aspect` | off, cap 16:9 | every session |
+ | World-scene predicate | `psx_mod_set_world_scene_predicate` | NULL | every session |
++| Native 4:3 scene predicate | `psx_mod_set_native_scene_predicate` (internal `gpu_ws_set_native_scene_predicate`) | NULL | every session, and again before plugin activation |
+ | Retained-scene predicate | `psx_mod_set_retained_scene_predicate` | NULL | every session |
+ | Adaptive backdrop preload | `psx_mod_set_adaptive_backdrop_preload` | 0 | every session |
+ | Draw-distance clamps | `psx_mod_set_draw_distance_clamp` | off | every session |
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index 101b75df..7c304bb1 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -325,6 +325,10 @@ int  gpu_ws_netplay_local_viewport_width(void);
+  * full-2D menu/title screen), so the squash is suppressed and content drawn
+  * pixel-native. The present path uses the same predicate to pillarbox. */
+ int  gpu_ws_present_native_43(void);
++/* Same classification for the presenter: a mod native-scene veto is taken as
++ * it was when the displayed buffer was drawn (see gpu.c). */
++int  gpu_ws_present_native_43_displayed(void);
++int  ws_native_wide_presented(void);
+ /* Per-side X cull-margin (screen/world units) emitted into the game's draw-
+  * cull immediates by the recompiler ([widescreen.cull]); 0 unless stretching. */
+ int  psx_ws_x_margin(void);
+diff --git a/runtime/include/mod_plugins.h b/runtime/include/mod_plugins.h
+index a26512a7..2643144e 100644
+--- a/runtime/include/mod_plugins.h
++++ b/runtime/include/mod_plugins.h
+@@ -549,6 +549,24 @@ void psx_mod_set_retained_scene_predicate(PSXModRetainedScenePredicate predicate
+ typedef int (*PSXModWorldScenePredicate)(void);
+ void psx_mod_set_world_scene_predicate(PSXModWorldScenePredicate predicate);
+ 
++/* Opt-in native 4:3 veto, the counterpart of the world-scene predicate. A
++ * nonzero result presents the current frame at native 4:3 (pillarboxed, no
++ * native-wide draw offset or widened draw area), overriding every wide
++ * classification, the world-scene predicate included. Zero defers to the
++ * normal classifier; NULL removes the callback. Inert unless widescreen is
++ * engaged. Use it for a known 2D screen that a title's own classifier sees as
++ * a 3D scene (for example a transition drawn while the gameplay state is
++ * active). Presentation only: the cull envelope (psx_mod_widescreen_x_margin)
++ * keeps the configured margin, so the guest sees no difference. The live
++ * result governs drawing; presentation uses the result under which the
++ * displayed buffer was drawn, so a double-buffered title switches cleanly
++ * (no wide frame shown cropped, no stale reveal margins). The pure,
++ * cheap callback runs on the emulation thread: no GPU calls, allocation or
++ * guest-state writes. Registration is host configuration, not savestate data,
++ * and is cleared at every session start before plugin activation. */
++typedef int (*PSXModNativeScenePredicate)(void);
++void psx_mod_set_native_scene_predicate(PSXModNativeScenePredicate predicate);
++
+ /*
+  * Read the committed value of one of this package's declared options, as the
+  * player left it in the launcher (or the manifest default when untouched).
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index c5b0b503..ceb7fdca 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -507,9 +507,11 @@ static int ws_2d_only_scene(void) {
+         f - ws_last_world3d_stamp <= 2u, WS_2D_SCENE_HYSTERESIS);
+ }
+ 
++static void ws_veto_latch_reset(void);
+ /* Host-derived presentation evidence is not serialized guest state. Relearn it
+  * after reset/load instead of carrying the old scene's classification over. */
+ static void ws_reset_scene_history(void) {
++    ws_veto_latch_reset();
+     ws_world_scale_reset(&ws_world_scale, (uint32_t)s_frame_count);
+     uint32_t expired = (uint32_t)s_frame_count - 1000u;
+     memset(&ws_scene_latch, 0, sizeof ws_scene_latch);
+@@ -527,6 +529,8 @@ static PSXModRetainedScenePredicate s_ws_retained_scene_predicate;
+ static int (*s_ws_native_scene_predicate)(void);
+ static WsSceneHold s_ws_scene_hold;
+ static uint32_t ws_display_origin(void);
++static void ws_veto_latch_draw(void);
++static int ws_veto_latch_displayed(int *veto);
+ 
+ void psx_mod_set_retained_scene_predicate(PSXModRetainedScenePredicate predicate) {
+     s_ws_retained_scene_predicate = predicate;
+@@ -536,12 +540,25 @@ void psx_mod_set_retained_scene_predicate(PSXModRetainedScenePredicate predicate
+ 
+ void gpu_ws_set_native_scene_predicate(int (*predicate)(void)) {
+     s_ws_native_scene_predicate = predicate;
++    ws_veto_latch_reset();
+ }
+ 
+-int gpu_ws_present_native_43(void) {
++/* Public mod API (mod_plugins.h): the same veto, for title plugins. */
++void psx_mod_set_native_scene_predicate(PSXModNativeScenePredicate predicate) {
++    gpu_ws_set_native_scene_predicate(predicate);
++}
++
++/* `displayed`: the caller presents the displayed buffer (see
++ * gpu_ws_present_native_43_displayed). */
++static int ws_present_native_43_impl(int displayed) {
+     if (!ws_engaged()) return 0;
+-    if (s_ws_native_scene_predicate && s_ws_native_scene_predicate())
+-        return 1;
++    if (s_ws_native_scene_predicate) {
++        int veto = s_ws_native_scene_predicate() != 0;
++        /* The live veto governs drawing. Presentation follows the veto the
++         * displayed buffer was drawn under (noted per GP0 draw/fill). */
++        if (displayed) (void)ws_veto_latch_displayed(&veto);
++        if (veto) return 1;
++    }
+     int hold_enabled = ws_mode == 2 && s_ws_retained_scene_predicate != NULL;
+     int hold = hold_enabled ? s_ws_retained_scene_predicate() : PSX_MOD_SCENE_RELEASE;
+     uint32_t origin = hold_enabled ? ws_display_origin() : 0;
+@@ -572,6 +589,15 @@ int gpu_ws_present_native_43(void) {
+     return s_ws_fmv_cached;
+ }
+ 
++int gpu_ws_present_native_43(void) { return ws_present_native_43_impl(0); }
++
++/* Presenter's view of the same classification. A double-buffered title shows
++ * a buffer drawn one or more vblanks earlier, so a native-scene veto that has
++ * just started or ended does not describe it yet: use the veto that buffer
++ * was drawn under (wide-drawn frames stay wide, frames drawn during the veto
++ * stay 4:3, so neither a cropped wide frame nor stale reveal margins show). */
++int gpu_ws_present_native_43_displayed(void) { return ws_present_native_43_impl(1); }
++
+ /* Squash applies only when configured AND the frame is being stretched. */
+ static int ws_active(void) { return ws_configured() && !gpu_ws_present_native_43(); }
+ 
+@@ -590,6 +616,10 @@ static int ws_active(void) { return ws_configured() && !gpu_ws_present_native_43
+ int ws_native_wide_active(void) {
+     return ws_mode == 2 && !gpu_ws_present_native_43();
+ }
++/* ws_native_wide_active() for the presenter (displayed buffer). */
++int ws_native_wide_presented(void) {
++    return ws_mode == 2 && !gpu_ws_present_native_43_displayed();
++}
+ /* Cull/spawn setup often runs while a scene is loading, before the first GTE
+  * frame can classify it as gameplay.  Keep that pre-render setup aware of the
+  * configured native-wide viewport; presentation itself remains gated by
+@@ -4067,6 +4097,44 @@ static uint32_t ws_display_origin(void) {
+     return display_area_x | (display_area_y << 10);
+ }
+ 
++/* Native-scene veto per drawn buffer, keyed by its VRAM origin (draw-area
++ * top-left; a displayed buffer is found by its display origin). Host
++ * presentation state, not guest state: cleared on reset/load and whenever the
++ * predicate changes. */
++#define WS_VETO_LATCH_N 4
++static struct { uint32_t origin; uint8_t veto, used; } ws_veto_latch[WS_VETO_LATCH_N];
++static unsigned ws_veto_latch_next;
++static void ws_veto_latch_reset(void) {
++    memset(ws_veto_latch, 0, sizeof ws_veto_latch);
++    ws_veto_latch_next = 0;
++}
++/* A fill or drawing command reached the current draw buffer: it now holds
++ * content drawn under the live veto. Only real GP0 work updates the latch, so
++ * vblanks on which a title keeps its frame (no drawing) leave it unchanged. */
++static void ws_veto_latch_draw(void) {
++    if (!s_ws_native_scene_predicate) return;
++    int veto = s_ws_native_scene_predicate() != 0;
++    uint32_t origin = draw_area_left | (draw_area_top << 10);
++    for (int i = 0; i < WS_VETO_LATCH_N; i++)
++        if (ws_veto_latch[i].used && ws_veto_latch[i].origin == origin) {
++            ws_veto_latch[i].veto = (uint8_t)(veto != 0);
++            return;
++        }
++    unsigned i = ws_veto_latch_next++ % WS_VETO_LATCH_N;
++    ws_veto_latch[i].origin = origin;
++    ws_veto_latch[i].veto = (uint8_t)(veto != 0);
++    ws_veto_latch[i].used = 1;
++}
++static int ws_veto_latch_displayed(int *veto) {
++    uint32_t origin = ws_display_origin();
++    for (int i = 0; i < WS_VETO_LATCH_N; i++)
++        if (ws_veto_latch[i].used && ws_veto_latch[i].origin == origin) {
++            *veto = ws_veto_latch[i].veto;
++            return 1;
++        }
++    return 0;  /* never drawn under the predicate: keep the live value */
++}
++
+ /* ----- Native-wide compositor driving (see runtime/src/gpu_sw_renderer.c) ----
+  * The renderer keeps a separate wide surface per framebuffer; we tell it which
+  * back buffer each draw targets and present from the displayed buffer's surface.
+@@ -8089,6 +8157,9 @@ static void gp0_execute_command(void) {
+         ws_note_backdrop(opcode);   /* ...and its finite-backdrop veto */
+     }
+ 
++    if (opcode == 0x02 || (opcode >= 0x20 && opcode <= 0x7F))
++        ws_veto_latch_draw();
++
+     /* Categorize for diagnostics */
+     if (opcode <= 0x01) gp0_nop_count++;
+     else if (opcode == 0x02) gp0_fill_count++;
+@@ -8486,6 +8557,7 @@ static void gpu_write_gp0_body(uint32_t val) {
+         gr_set_semi_transparency(polyline_semi_trans, (int)semi_transparency);
+         gp0_state = shaded ? GP0_POLYLINE_SHADED : GP0_POLYLINE_MONO;
+         gp0_draw_count++;
++        ws_veto_latch_draw();
+         /* Record polyline header (variable-length body not captured;
+          * just enough so per-frame stream shows the polyline existed). */
+         gp0_opcode_count[opcode]++;
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index d8a1a29e..11b68a50 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -9728,7 +9728,7 @@ static void headless_present_image_ring_capture(void) {
+     GpuDisplayInfo di;
+     gpu_get_display_info(&di);
+     if (di.disabled || di.width == 0 || di.height == 0 || di.depth24) return;
+-    const bool fmv_frame = !g_ws_engaged || gpu_ws_present_native_43() != 0;
++    const bool fmv_frame = !g_ws_engaged || gpu_ws_present_native_43_displayed() != 0;
+ #ifndef PSX_SDL_NO_RENDER
+     /* Render thread: the same capture, queued at this point of the frame
+      * instead of a per-frame sync point (gl_renderer_ring_capture). */
+@@ -9737,7 +9737,7 @@ static void headless_present_image_ring_capture(void) {
+         int cw = slot >= 0 ? (int)di.width / 2 : (int)di.width;
+         int cx = (int)di.display_x + (slot == 1 ? (int)di.width - cw : 0);
+         gl_renderer_ring_capture((uint32_t)s_frame_count,
+-                                 (!fmv_frame && ws_native_wide_active() && gr_wide_supported()) ? 1 : 0,
++                                 (!fmv_frame && ws_native_wide_presented() && gr_wide_supported()) ? 1 : 0,
+                                  (int)di.display_x, (int)di.display_y, (int)di.height,
+                                  cx, (int)di.display_y, cw, (int)di.height);
+         return;
+@@ -9747,7 +9747,7 @@ static void headless_present_image_ring_capture(void) {
+     int w = 0, h = 0;
+     uint32_t vx = 0, vy = 0, vw = di.width, vh = di.height;
+     const bool game_view = netplay_game_local_view(di, &vx, &vy, &vw, &vh);
+-    if (!game_view && !fmv_frame && ws_native_wide_active() &&
++    if (!game_view && !fmv_frame && ws_native_wide_presented() &&
+         gr_wide_supported()) {
+         buf.resize((size_t)1024 * 4 * 512 * 4);
+         if (gr_wide_dump_full(buf.data(), (int)buf.size(), &w, &h,
+@@ -11292,8 +11292,10 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+          * menu/title screens. gpu_ws_present_native_43() is the single source
+          * of truth, shared with the GTE/GPU squash so content and present stay
+          * locked: we squash IFF we stretch. depth24 always classifies as FMV
+-         * even if the ws layer is not engaged yet (4:3 titles). */
+-        fmv_frame = di.depth24 || !g_ws_engaged || gpu_ws_present_native_43() != 0;
++         * even if the ws layer is not engaged yet (4:3 titles). The _displayed
++         * form takes a mod native-scene veto as it was when the displayed
++         * buffer was drawn. */
++        fmv_frame = di.depth24 || !g_ws_engaged || gpu_ws_present_native_43_displayed() != 0;
+         /* MDEC movies are already decoded at their authored cadence and are
+          * CPU/upload heavy. High-refresh crossfades only contend with decoding
+          * and can starve audio, so present native-4:3/MDEC phases directly.
+@@ -11308,7 +11310,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+             game_view ? -1 : netplay_local_viewport_slot();
+         const bool local_viewport_crop = local_viewport_slot >= 0;
+         bool local_viewport_wide =
+-            local_viewport_crop && g_ws_engaged && ws_native_wide_active() &&
++            local_viewport_crop && g_ws_engaged && ws_native_wide_presented() &&
+             gr_wide_supported() && gpu_ws_netplay_local_viewport_width() > 0;
+ 
+         /* Canonical present width. Native-wide does NOT widen the canonical read
+@@ -11320,7 +11322,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+          * wide compositor, present the wider surface (canonical width + EXTRA)
+          * from the displayed buffer's surface. FMV/menu frames stay 4:3. */
+         bool wide_present = (!fmv_frame && !di.depth24 && g_ws_engaged &&
+-                             ws_native_wide_active() && gr_wide_supported() &&
++                             ws_native_wide_presented() && gr_wide_supported() &&
+                              !game_view &&
+                              (!local_viewport_crop || local_viewport_wide));
+         if (wide_present) {
+diff --git a/runtime/tests/test_ws_world_scene.c b/runtime/tests/test_ws_world_scene.c
+index 590c1373..524cc009 100644
+--- a/runtime/tests/test_ws_world_scene.c
++++ b/runtime/tests/test_ws_world_scene.c
+@@ -12,6 +12,8 @@ static int world_scene(void) { ++calls; return world; }
+ static int retained_scene(void) { return hold; }
+ static int native_scene(void) { return native_effect; }
+ static int native_43(void) { ++s_frame_count; return gpu_ws_present_native_43(); }
++static void draw(void) { ws_veto_latch_draw(); }
++
+ 
+ int main(void) {
+     uint32_t allowed = 0x100;
+@@ -45,6 +47,40 @@ int main(void) {
+     native_effect=1; ws_mode=0; assert(native_43()==0); /* Off stays inert. */
+     ws_mode=2; gpu_ws_set_native_scene_predicate(NULL);
+     assert(native_43()==0); /* No policy left behind after unregister. */
++    /* Public mod API: same veto, same unregister. */
++    ws_cfg_num = 16; ws_cfg_den = 9;
++    psx_mod_set_native_scene_predicate(native_scene);
++    native_effect=1; assert(native_43()==1 && !ws_native_wide_active());
++    assert(ws_native_wide_configured()); /* cull envelope keeps the margin */
++    native_effect=0; assert(native_43()==0 && ws_native_wide_active());
++    /* Presentation follows the veto the displayed buffer was drawn under
++     * (double buffering: buffer A at y 0, buffer B at y 256). draw() is a
++     * GP0 fill/draw command reaching the current draw buffer. */
++    draw_area_left = 0; draw_area_top = 0;       /* drawing A */
++    display_area_x = 0; display_area_y = 256;    /* showing B (never drawn) */
++    native_effect=1; draw();                     /* A drawn under the veto */
++    assert(gpu_ws_present_native_43_displayed()==1); /* B unknown: live */
++    draw_area_top = 256; native_effect=0; draw(); /* B drawn wide */
++    display_area_y = 0;                          /* show A */
++    assert(gpu_ws_present_native_43_displayed()==1 && !ws_native_wide_presented());
++    assert(native_43()==0);                      /* drawing still live */
++    display_area_y = 256;                        /* show B */
++    native_effect=1;                             /* veto starts, B on screen */
++    assert(gpu_ws_present_native_43_displayed()==0 && ws_native_wide_presented());
++    draw_area_top = 0;                           /* A is back buffer ... */
++    assert(native_43()==1);                      /* ... classified, not drawn */
++    native_effect=0; assert(native_43()==0);     /* veto over, still no draw */
++    display_area_y = 0;                          /* A shown: drawn under veto */
++    assert(gpu_ws_present_native_43_displayed()==1);
++    draw(); assert(gpu_ws_present_native_43_displayed()==0); /* A redrawn wide */
++    draw_area_top = 256; native_effect=1; draw();
++    psx_mod_set_native_scene_predicate(native_scene); /* re-register clears */
++    display_area_y = 256; native_effect=0;
++    assert(gpu_ws_present_native_43_displayed()==0); /* B not latched: live */
++    draw_area_top = 0; display_area_y = 0;
++    psx_mod_set_native_scene_predicate(NULL);
++    native_effect=1; assert(native_43()==0);
++    native_effect=0; ws_cfg_num = 4; ws_cfg_den = 3;
+     psx_mod_set_retained_scene_predicate(retained_scene);
+     hold = 0;
+     assert(native_43() == 0);
+@@ -57,6 +93,6 @@ int main(void) {
+     world = 1;
+     psx_mod_set_world_scene_predicate(NULL);
+     assert(native_43() == 1); /* unregistration restores original policy */
+-    puts("PASS opt-in scope, world scene, defer, FMV veto, retained frame and unregister");
++    puts("PASS opt-in scope, world scene, defer, FMV veto, retained frame, unregister, public native veto and displayed-buffer latch");
+     return 0;
+ }

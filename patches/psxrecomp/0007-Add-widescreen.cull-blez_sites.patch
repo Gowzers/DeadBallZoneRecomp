@@ -1,0 +1,607 @@
+From eac510b83adb952c030b202ca1a39de98b057ddb Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 07/11] Add [widescreen.cull] blez_sites
+
+A generic explicit cull-site kind for point tests whose left edge is
+`blez SX, offscreen` (on screen only from x = 1), followed by an slt against a
+loaded width. Emitted through psx_ws_cull_blez: taken only while
+SX <= -margin, so a point in the revealed left band counts as on screen.
+Identity at 4:3, emits nothing when empty, fails main-EXE generation on an
+opcode mismatch (overlay variants at the same address stay vanilla), and
+enters the overlay-cache hash only when non-empty. The dirty-RAM interpreter
+honours the same list (gpu_ws_set_blez_cull_sites).
+
+First user: DBZ: Dead Ball Zone's per-player markers, whose off-screen
+indicator then pins to the wide edges. Its edge clamp
+(`slti t,x,16; beqz t,skip; addiu x,zero,16`) needs no new kind:
+slti_lower_sites and bias_lower_sites already widen both instructions;
+WIDESCREEN.md now says so.
+
+Also move bias_lower_sites into a capture view's segment like every other
+explicit kind (segment_variants.cpp had left it out).
+
+OpenBIOS emitter stamp refreshed after tools/regen_bios.sh --compare
+reported the BIOS output unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/WIDESCREEN.md                            | 13 +++-
+ docs/config_schema.md                         |  7 +-
+ generated/OpenBIOS.emitter.sha                |  2 +-
+ recompiler/include/code_generator.h           |  3 +
+ recompiler/src/code_generator.cpp             | 19 ++++--
+ recompiler/src/config_loader.cpp              |  5 ++
+ recompiler/src/config_loader.h                |  5 ++
+ recompiler/src/main_psx.cpp                   |  5 ++
+ recompiler/src/segment_variants.cpp           |  2 +
+ .../tests/ws_cull_edge_codegen_test.cpp       | 64 ++++++++++++++++++-
+ runtime/include/gpu.h                         |  7 ++
+ .../include/overlay_dispatch_preamble.c.inc   |  5 ++
+ runtime/include/ws_cull_edge.h                | 17 +++++
+ runtime/src/dirty_ram_interp.c                |  6 +-
+ runtime/src/gpu.c                             | 15 +++++
+ runtime/src/main.cpp                          |  2 +
+ .../tests/test_deferred_switch_interp_spin.c  |  1 +
+ runtime/tests/test_ws_cull_edge_interp.c      | 17 ++++-
+ 18 files changed, 182 insertions(+), 13 deletions(-)
+
+diff --git a/docs/WIDESCREEN.md b/docs/WIDESCREEN.md
+index 8c841d73..199d5766 100644
+--- a/docs/WIDESCREEN.md
++++ b/docs/WIDESCREEN.md
+@@ -267,6 +267,7 @@ apply the same helpers.
+ | `slti_lower_sites` | `slti rt, SX, -W` | `rt = SX < -W - m` |
+ | `bltz_sites` | `bltz SX, reject` (last vertex of a left chain) | taken while `SX < -m` |
+ | `bgez_sites` | `bgez SX, keep` (other vertices of a left chain) | taken while `SX >= -m` |
++| `blez_sites` | `blez SX, reject` (a point on screen only from `x = 1`) | taken while `SX <= -m` |
+ | `clip_edge_x_load_sites` | `lh`/`lhu`/`lw` of a clip-rectangle X bound, to a nonzero register | a loaded `0` becomes `-m`, a loaded `clip_edge_width` becomes `W + m`; other values unchanged |
+ | `branch_keep_sites` | a conditional reject branch (`beq`, `bne`, `blez`, `bgtz` or REGIMM) | not taken |
+ 
+@@ -277,6 +278,14 @@ band (x0 in `[-m, 0)`, x3 `< -m`), so the quad pops out at the left edge.
+ With both kinds listed the chain rejects exactly when every vertex is left of
+ `-m`.
+ 
++`blez_sites` covers point tests whose left edge is `SX <= 0` (`blez sx,
++offscreen`, then `slt` against a loaded width), such as a marker drawn over a
++character that turns into an edge-pinned arrow when the point leaves the
++screen. Pair the right edge with `clip_edge_x_load_sites`. An edge clamp of
++the form `slti t,x,16; beqz t,skip; addiu x,zero,16` widens with existing
++kinds: `slti_lower_sites` on the `slti` (`x < 16 - m`) and `bias_lower_sites`
++on the `addiu` (`16 - m`, with `activation_guard_pixels = 0`).
++
+ `clip_edge_x_load_sites` covers renderers that compare vertices against a
+ clip rectangle they load (R4 keeps one in scratchpad for each viewport). Only
+ bounds equal to a screen edge move, so full-width viewports widen on each side
+@@ -294,8 +303,8 @@ clip_edge_width = 320                    # optional; default screen_w_imms[0]
+ ```
+ 
+ The interpreter's copies of these lists are sorted and capped at 256 entries
+-per key; a longer list is logged rather than silently truncated. `bgez_sites`
+-and `clip_edge_x_load_sites` enter the overlay-cache identity only when they
++per key; a longer list is logged rather than silently truncated. `bgez_sites`,
++`blez_sites` and `clip_edge_x_load_sites` enter the overlay-cache identity only when they
+ are non-empty, so titles that do not use them keep their caches.
+ 
+ `screen_x_sites` is the explicit form of the `auto_screen_x` compare, for a
+diff --git a/docs/config_schema.md b/docs/config_schema.md
+index 35f28457..db482c9a 100644
+--- a/docs/config_schema.md
++++ b/docs/config_schema.md
+@@ -448,7 +448,7 @@ expected = "0x2402FF00" # addiu v0,zero,-256
+   instruction word. The helper is identity at 4:3.
+ 
+ Signed per-vertex screen-X culls can be listed site by site
+-(`slti_sites`, `slti_lower_sites`, `bltz_sites`, `bgez_sites`,
++(`slti_sites`, `slti_lower_sites`, `bltz_sites`, `bgez_sites`, `blez_sites`,
+ `clip_edge_x_load_sites` with `clip_edge_width`, `branch_keep_sites`). All are
+ identity at 4:3, empty by default, and need a regen; `docs/WIDESCREEN.md`
+ ("Explicit screen-X cull sites") has the semantics of each kind:
+@@ -457,16 +457,17 @@ identity at 4:3, empty by default, and need a regen; `docs/WIDESCREEN.md`
+ [widescreen.cull]
+ bgez_sites = ["0x80013F40"]              # bgez SX,keep: keep while SX >= -margin
+ bltz_sites = ["0x80013F58"]              # bltz SX,reject: reject while SX < -margin
++blez_sites = ["0x80032578"]              # blez SX,reject: reject while SX <= -margin
+ clip_edge_x_load_sites = ["0x8005F5F4"]  # lh of a clip bound: 0 -> -m, W -> W+m
+ clip_edge_width = 320                    # 1..1024; default screen_w_imms[0]
+ ```
+ 
+ - Main-EXE generation fails (exit 1) when a listed address does not hold the
+-  expected instruction: `slti` for both slti kinds, exactly `bltz` / `bgez`,
++  expected instruction: `slti` for both slti kinds, exactly `bltz` / `bgez` / `blez`,
+   `lh`/`lhu`/`lw` to a nonzero register for clip-edge loads, and a
+   conditional branch (`beq`, `bne`, `blez`, `bgtz` or REGIMM) for
+   `branch_keep_sites`.
+-- `bgez_sites` and `clip_edge_x_load_sites` (with the width) contribute to the
++- `bgez_sites`, `blez_sites` and `clip_edge_x_load_sites` (with the width) contribute to the
+   overlay-cache identity only when non-empty.
+ 
+ Explicit `bias_sites` / `bias_lower_sites` / `range_sites` may opt into an additional resident
+diff --git a/generated/OpenBIOS.emitter.sha b/generated/OpenBIOS.emitter.sha
+index 62eb09fb..d78b6792 100644
+--- a/generated/OpenBIOS.emitter.sha
++++ b/generated/OpenBIOS.emitter.sha
+@@ -1 +1 @@
+-877d6adaa230d864ad12c338114030927b1f7b7424ba20ccd9213c988d6e422c
++513f004a2f79cece1c5c9988a9467e3d80182a23e62b09c1cdbd7d8eaa13623a
+diff --git a/recompiler/include/code_generator.h b/recompiler/include/code_generator.h
+index fc1b2f2a..23a6a7f0 100644
+--- a/recompiler/include/code_generator.h
++++ b/recompiler/include/code_generator.h
+@@ -138,6 +138,9 @@ struct CodeGenConfig {
+     // bgez_sites): keep while rs >= -margin. Pairs with bltz_sites to make a
+     // signed per-vertex left-edge chain exact. Identity at 4:3.
+     std::set<uint32_t> ws_cull_bgez_sites;
++    // `blez rs, reject` emitted through psx_ws_cull_blez ([widescreen.cull]
++    // blez_sites): taken only while rs <= -margin. Identity at 4:3.
++    std::set<uint32_t> ws_cull_blez_sites;
+     // lh/lhu/lw screen-X clip-bound loads emitted through psx_ws_clip_edge_x
+     // ([widescreen.cull] clip_edge_x_load_sites): 0 -> -margin and
+     // ws_cull_clip_edge_width -> width+margin while revealed; identity at 4:3.
+diff --git a/recompiler/src/code_generator.cpp b/recompiler/src/code_generator.cpp
+index cdef89f8..cd676762 100644
+--- a/recompiler/src/code_generator.cpp
++++ b/recompiler/src/code_generator.cpp
+@@ -1030,10 +1030,11 @@ std::string CodeGenerator::translate_mtlo(uint32_t instr) {
+ }
+ 
+ // Explicit branch-site kinds ([widescreen.cull] bltz_sites, bgez_sites,
+-// branch_keep_sites) name one conditional branch each. In the main EXE a
+-// listed address holding anything else is a hard error, as for the other
+-// explicit kinds: bltz_sites needs `bltz` (REGIMM rt=0), bgez_sites `bgez`
+-// (REGIMM rt=1), branch_keep_sites a conditional branch the emitter can keep
++// blez_sites, branch_keep_sites) name one conditional branch each. In the
++// main EXE a listed address holding anything else is a hard error, as for the
++// other explicit kinds: bltz_sites needs `bltz` (REGIMM rt=0), bgez_sites
++// `bgez` (REGIMM rt=1), blez_sites `blez`, branch_keep_sites a conditional
++// branch the emitter can keep
+ // (REGIMM, beq, bne, blez, bgtz). Overlay variants at the same address keep
+ // their vanilla code.
+ void CodeGenerator::check_explicit_branch_site(uint32_t addr, uint32_t instr) const {
+@@ -1047,6 +1048,8 @@ void CodeGenerator::check_explicit_branch_site(uint32_t addr, uint32_t instr) co
+     } else if (config_.ws_cull_bgez_sites.count(addr) &&
+                !(op == 0x01u && rt == 0x01u)) {
+         kind = "bgez"; want = "bgez";
++    } else if (config_.ws_cull_blez_sites.count(addr) && op != 0x06u) {
++        kind = "blez"; want = "blez";
+     } else if (config_.ws_cull_branch_keep_sites.count(addr) &&
+                !(op == 0x01u || (op >= 0x04u && op <= 0x07u))) {
+         kind = "branch_keep"; want = "a conditional branch";
+@@ -1179,6 +1182,13 @@ std::string CodeGenerator::generate_branch_condition(uint32_t instr, uint32_t ad
+ 
+         case 0x06: // blez
+         case 0x16: // blezl
++            // Explicit [widescreen.cull] blez_sites: a point test's left-edge
++            // reject (on screen only from x = 1), taken only while
++            // x <= -margin. Identity at 4:3. blezl (not R3000A) stays vanilla.
++            if (opcode == 0x06 && config_.ws_cull_blez_sites.count(addr))
++                return fmt::format(
++                    "psx_ws_cull_blez({}) /* ws cull (left edge, blez) */",
++                    reg_name(rs));
+             if (const std::string n = nclip_sign_branch("<="); !n.empty())
+                 return n;
+             return keep_branch_if_wide(
+@@ -4651,6 +4661,7 @@ void CodeGenerator::emit_runtime_externs(std::ostream& ss) const {
+     ss << "extern int  psx_ws_cull_slti_lower(uint32_t sx, uint32_t imm); /* ws cull signed lower edge (gpu.c) */\n";
+     ss << "extern int  psx_ws_cull_bltz(uint32_t v);                  /* ws cull signed left edge (gpu.c) */\n";
+     ss << "extern int  psx_ws_cull_bgez(uint32_t v);                  /* ws cull signed left keep (gpu.c) */\n";
++    ss << "extern int  psx_ws_cull_blez(uint32_t v);                  /* ws cull signed left edge, blez (gpu.c) */\n";
+     ss << "extern uint32_t psx_ws_clip_edge_x(uint32_t v, uint32_t w); /* ws cull clip-edge bound load (gpu.c) */\n";
+     // Only for a config that lists screen_x_sites, so the declarations of
+     // every other title stay byte-identical.
+diff --git a/recompiler/src/config_loader.cpp b/recompiler/src/config_loader.cpp
+index ffa6d3f6..4e60c044 100644
+--- a/recompiler/src/config_loader.cpp
++++ b/recompiler/src/config_loader.cpp
+@@ -146,6 +146,8 @@ uint32_t overlay_codegen_config_hash(const GameConfig& c) {
+     // title uses them, so every existing overlay cache stays valid.
+     if (!c.ws_cull_bgez_sites.empty())
+         h.words("cull_bgez", c.ws_cull_bgez_sites);
++    if (!c.ws_cull_blez_sites.empty())
++        h.words("cull_blez", c.ws_cull_blez_sites);
+     if (!c.ws_cull_clip_edge_x_load_sites.empty()) {
+         h.words("cull_clip_edge_x_load", c.ws_cull_clip_edge_x_load_sites);
+         h.u32(ws_cull_clip_edge_width(c));
+@@ -2556,6 +2558,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
+     std::vector<uint32_t> ws_cull_nclip_exact_sites;
+     std::vector<uint32_t> ws_cull_branch_keep_sites;
+     std::vector<uint32_t> ws_cull_bgez_sites;
++    std::vector<uint32_t> ws_cull_blez_sites;
+     std::vector<uint32_t> ws_cull_clip_edge_x_load_sites;
+     uint32_t ws_cull_clip_edge_width = 0;
+     std::vector<WidescreenCullKeepSite> ws_cull_keep_sites;
+@@ -2600,6 +2603,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
+             load_sites("nclip_exact_sites", ws_cull_nclip_exact_sites);
+             load_sites("branch_keep_sites", ws_cull_branch_keep_sites);
+             load_sites("bgez_sites", ws_cull_bgez_sites);
++            load_sites("blez_sites", ws_cull_blez_sites);
+             load_sites("clip_edge_x_load_sites", ws_cull_clip_edge_x_load_sites);
+             if (cull.contains("clip_edge_width")) {
+                 const int64_t width = toml::find<int64_t>(cull, "clip_edge_width");
+@@ -3204,6 +3208,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
+         /*ws_bg2d_packet_cap*/    ws_bg2d_packet_cap,
+     };
+     loaded.ws_cull_bgez_sites = std::move(ws_cull_bgez_sites);
++    loaded.ws_cull_blez_sites = std::move(ws_cull_blez_sites);
+     loaded.ws_cull_clip_edge_x_load_sites =
+         std::move(ws_cull_clip_edge_x_load_sites);
+     loaded.ws_cull_clip_edge_width = ws_cull_clip_edge_width;
+diff --git a/recompiler/src/config_loader.h b/recompiler/src/config_loader.h
+index 695344a7..22f70f33 100644
+--- a/recompiler/src/config_loader.h
++++ b/recompiler/src/config_loader.h
+@@ -1563,6 +1563,11 @@ struct GameConfig {
+     // the revealed band. Must be REGIMM bgez (main EXE: hard error otherwise).
+     // Empty by default; identity at 4:3; regen required.
+     std::vector<uint32_t> ws_cull_bgez_sites;
++    // [widescreen.cull] blez_sites -- `blez SX, reject` left-edge tests of a
++    // point (vanilla: on screen only from x = 1). Taken only while
++    // SX <= -margin (psx_ws_cull_blez). Must be blez (main EXE: hard error
++    // otherwise). Empty by default; identity at 4:3; regen required.
++    std::vector<uint32_t> ws_cull_blez_sites;
+     // [widescreen.cull] clip_edge_x_load_sites -- lh/lhu/lw loads of a screen-X
+     // clip bound (e.g. a scratchpad clip rectangle compared with slt). While
+     // revealed, a loaded 0 becomes -margin and a loaded clip_edge_width becomes
+diff --git a/recompiler/src/main_psx.cpp b/recompiler/src/main_psx.cpp
+index 10144fbe..5fb22c6d 100644
+--- a/recompiler/src/main_psx.cpp
++++ b/recompiler/src/main_psx.cpp
+@@ -289,6 +289,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
+     std::set<uint32_t>    ws_cull_nclip_exact;  // [widescreen.cull] nclip_exact_sites
+     std::set<uint32_t>    ws_cull_branch_keep;  // [widescreen.cull] branch_keep_sites
+     std::set<uint32_t>    ws_cull_bgez;         // [widescreen.cull] bgez_sites
++    std::set<uint32_t>    ws_cull_blez;         // [widescreen.cull] blez_sites
+     std::set<uint32_t>    ws_cull_clip_edge_x_load; // [widescreen.cull] clip_edge_x_load_sites
+     uint32_t              ws_cull_clip_edge_width = 0; // [widescreen.cull] clip_edge_width
+     std::vector<PSXRecompV4::WidescreenCullKeepSite> ws_cull_keep;
+@@ -370,6 +371,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
+         ws_cull_nclip_exact.insert(cfg.ws_cull_nclip_exact_sites.begin(), cfg.ws_cull_nclip_exact_sites.end());
+         ws_cull_branch_keep.insert(cfg.ws_cull_branch_keep_sites.begin(), cfg.ws_cull_branch_keep_sites.end());
+         ws_cull_bgez.insert(cfg.ws_cull_bgez_sites.begin(), cfg.ws_cull_bgez_sites.end());
++        ws_cull_blez.insert(cfg.ws_cull_blez_sites.begin(), cfg.ws_cull_blez_sites.end());
+         ws_cull_clip_edge_x_load.insert(cfg.ws_cull_clip_edge_x_load_sites.begin(),
+                                         cfg.ws_cull_clip_edge_x_load_sites.end());
+         if (!cfg.ws_cull_clip_edge_x_load_sites.empty())
+@@ -497,6 +499,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
+         ws_cull_nclip_exact.insert(wscfg.ws_cull_nclip_exact_sites.begin(), wscfg.ws_cull_nclip_exact_sites.end());
+         ws_cull_branch_keep.insert(wscfg.ws_cull_branch_keep_sites.begin(), wscfg.ws_cull_branch_keep_sites.end());
+         ws_cull_bgez.insert(wscfg.ws_cull_bgez_sites.begin(), wscfg.ws_cull_bgez_sites.end());
++        ws_cull_blez.insert(wscfg.ws_cull_blez_sites.begin(), wscfg.ws_cull_blez_sites.end());
+         ws_cull_clip_edge_x_load.insert(wscfg.ws_cull_clip_edge_x_load_sites.begin(),
+                                         wscfg.ws_cull_clip_edge_x_load_sites.end());
+         if (!wscfg.ws_cull_clip_edge_x_load_sites.empty() && !ws_cull_clip_edge_width)
+@@ -728,6 +731,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
+         check_set("widescreen.cull.nclip_exact_sites", ws_cull_nclip_exact);
+         check_set("widescreen.cull.branch_keep_sites", ws_cull_branch_keep);
+         check_set("widescreen.cull.bgez_sites", ws_cull_bgez);
++        check_set("widescreen.cull.blez_sites", ws_cull_blez);
+         check_set("widescreen.cull.clip_edge_x_load_sites", ws_cull_clip_edge_x_load);
+         check_set("widescreen.backdrop.x_sites", ws_backdrop_x);
+         check_set("widescreen.backdrop.unsquash_funcs", ws_backdrop_unsquash);
+@@ -1640,6 +1644,7 @@ static int psxrecomp_game_main(int argc, char** argv) {
+     codegen_config.ws_cull_nclip_exact_sites = ws_cull_nclip_exact;
+     codegen_config.ws_cull_branch_keep_sites = ws_cull_branch_keep;
+     codegen_config.ws_cull_bgez_sites = ws_cull_bgez;
++    codegen_config.ws_cull_blez_sites = ws_cull_blez;
+     codegen_config.ws_cull_clip_edge_x_load_sites = ws_cull_clip_edge_x_load;
+     if (ws_cull_clip_edge_width)
+         codegen_config.ws_cull_clip_edge_width = ws_cull_clip_edge_width;
+diff --git a/recompiler/src/segment_variants.cpp b/recompiler/src/segment_variants.cpp
+index fff23060..83bca3cd 100644
+--- a/recompiler/src/segment_variants.cpp
++++ b/recompiler/src/segment_variants.cpp
+@@ -162,6 +162,7 @@ CodeGenConfig move_exact_config_sites(const CodeGenConfig& cfg, At at) {
+     move_set(v.load_charge_batch_funcs);
+     move_set(v.ws_backdrop_unsquash_funcs);
+     move_set(v.ws_cull_bias_sites);
++    move_set(v.ws_cull_bias_lower_sites);
+     move_set(v.ws_cull_range_sites);
+     move_set(v.ws_cull_a1_sites);
+     move_set(v.ws_cull_screen_x_sites);
+@@ -169,6 +170,7 @@ CodeGenConfig move_exact_config_sites(const CodeGenConfig& cfg, At at) {
+     move_set(v.ws_cull_slti_lower_sites);
+     move_set(v.ws_cull_bltz_sites);
+     move_set(v.ws_cull_bgez_sites);
++    move_set(v.ws_cull_blez_sites);
+     move_set(v.ws_cull_clip_edge_x_load_sites);
+     move_set(v.ws_cull_negsub_sites);
+     move_set(v.ws_cull_vxrange_sites);
+diff --git a/recompiler/tests/ws_cull_edge_codegen_test.cpp b/recompiler/tests/ws_cull_edge_codegen_test.cpp
+index 2baedd71..512ae037 100644
+--- a/recompiler/tests/ws_cull_edge_codegen_test.cpp
++++ b/recompiler/tests/ws_cull_edge_codegen_test.cpp
+@@ -1,4 +1,4 @@
+-// [widescreen.cull] bgez_sites and clip_edge_x_load_sites: config parsing,
++// [widescreen.cull] bgez_sites, blez_sites and clip_edge_x_load_sites: config parsing,
+ // overlay-cache identity, emitted native code, main-EXE opcode guards (also
+ // for bltz_sites and branch_keep_sites), the bltz precedence under
+ // auto_screen_x, and the shared runtime math (ws_cull_edge.h) the emitted
+@@ -173,6 +173,7 @@ constexpr uint32_t kLhZero = 0x84800070u;    // lh    zero, 0x70(a0)
+ constexpr uint32_t kBltzalV0 = 0x04500002u;  // bltzal v0, +2
+ constexpr uint32_t kBeqV0 = 0x10400002u;     // beq   v0, zero, +2
+ constexpr uint32_t kJumpJr = 0x08004003u;    // j     kBase+12 (the jr)
++constexpr uint32_t kBlezV1 = 0x18600002u;    // blez  v1, +2
+ 
+ void loader_parses_new_kinds() {
+     auto config = load(base_config() + R"toml(bgez_sites = ["0x80010010", "0x80010014"]
+@@ -768,6 +769,66 @@ void runtime_math() {
+           "a negative margin is treated as 0");
+ }
+ 
++
++// [widescreen.cull] blez_sites: `blez SX, reject` of a point test, taken only
++// while SX <= -margin (DBZ: Dead Ball Zone's player markers).
++void blez_sites_kind() {
++    const std::string body = base_config();
++    const auto config = load(body + "blez_sites = [\"0x80010010\"]\n");
++    check(config.ws_cull_blez_sites == std::vector<uint32_t>({0x80010010u}),
++          "loader reads blez_sites");
++    check(load(body).ws_cull_blez_sites.empty(), "blez_sites defaults to empty");
++    const uint32_t plain_hash =
++        PSXRecompV4::overlay_codegen_config_hash(load(body));
++    check(plain_hash == PSXRecompV4::overlay_codegen_config_hash(
++                            load(body + "blez_sites = []\n")),
++          "an empty blez_sites leaves the overlay hash unchanged");
++    check(plain_hash != PSXRecompV4::overlay_codegen_config_hash(config),
++          "blez_sites enter the overlay hash when non-empty");
++
++    PSXRecomp::CodeGenConfig cg{};
++    cg.emit_comments = true;
++    const auto vanilla = generate_first_instruction(kBlezV1, cg).full_code;
++    check(vanilla.find("(int32_t)cpu->gpr[3] <= 0") != std::string::npos &&
++              vanilla.find("psx_ws_cull_blez") == std::string::npos,
++          "unlisted blez stays vanilla");
++    cg.ws_cull_blez_sites.insert(kBase);
++    check(generate_first_instruction(kBlezV1, cg).full_code.find(
++              "psx_ws_cull_blez(cpu->gpr[3]) /* ws cull (left edge, blez) */") !=
++              std::string::npos,
++          "listed blez routes through psx_ws_cull_blez");
++
++    check(exits_with_failure([&] { generate_first_instruction(kBltzV0, cg); }),
++          "a blez site holding bltz fails main-EXE generation");
++    check(exits_with_failure([&] { generate_first_instruction(kAddiuV0, cg); }),
++          "a blez site holding a non-branch fails main-EXE generation");
++
++    cg.overlay_mode = true;
++    check(generate_first_instruction(kBlezV1, cg).full_code.find(
++              "psx_ws_cull_blez(cpu->gpr[3])") != std::string::npos,
++          "overlay blez at a blez site emits psx_ws_cull_blez");
++    const auto overlay_bltz = generate_first_instruction(kBltzV0, cg).full_code;
++    check(overlay_bltz.find("(int32_t)cpu->gpr[2] < 0") != std::string::npos &&
++              overlay_bltz.find("psx_ws_cull_blez") == std::string::npos,
++          "overlay variant at a blez site stays vanilla");
++
++    PSXRecomp::PS1Executable exe{};
++    exe.header.load_address = kBase;
++    PSXRecomp::CodeGenerator generator(exe);
++    std::vector<PSXRecomp::GeneratedFunction> functions;
++    check(generator.build_shared_decls_header(functions).find(
++              "psx_ws_cull_blez(uint32_t v)") != std::string::npos,
++          "shared declarations include psx_ws_cull_blez");
++
++    for (int32_t v : {-1000, -86, -85, -1, 0, 1, 511, 512, 1000})
++        check(psx_ws_cull_blez_value(v, 0) == (v <= 0 ? 1 : 0),
++              "blez is vanilla at margin 0");
++    check(psx_ws_cull_blez_value(-85, 85) == 1, "blez rejects x = -m");
++    check(psx_ws_cull_blez_value(-84, 85) == 0, "blez keeps x = -m + 1");
++    check(psx_ws_cull_blez_value(0, 85) == 0, "blez keeps x = 0 while widened");
++    check(psx_ws_cull_blez_value(0, -7) == 1, "a negative margin is treated as 0");
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -792,6 +853,7 @@ int main(int argc, char** argv) {
+     sxy_runtime_math();
+     bltz_precedence_with_auto_screen_x(false);
+     bltz_precedence_with_auto_screen_x(true);
++    blez_sites_kind();
+ 
+     if (g_exit_probe >= 0) return 3;  // no call had that probe index
+     if (failures != 0) {
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index 656afabe..b15c9248 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -355,6 +355,9 @@ void gpu_ws_set_xclip_load_sites(const uint32_t *sites, int nsites);
+ void gpu_ws_set_branch_cull_sites(const uint32_t *bltz, int nbltz,
+                                   const uint32_t *bgez, int nbgez,
+                                   const uint32_t *keep, int nkeep);
++/* Interpreter copy of [widescreen.cull] blez_sites. Native code compiles it
++ * in. */
++void gpu_ws_set_blez_cull_sites(const uint32_t *sites, int nsites);
+ void gpu_ws_set_clip_edge_x_load_sites(const uint32_t *sites, int nsites,
+                                        uint32_t width);
+ void gpu_ws_set_cull_keep_sites(const uint32_t *addresses,
+@@ -421,6 +424,7 @@ int psx_ws_masked_reject_site(uint32_t pc, uint32_t instr,
+ int psx_ws_nclip_branch(uint32_t pc, uint32_t instr, int32_t mac0, int vanilla);
+ uint64_t gpu_ws_native_wide_nclip_rescues(void);
+ int  psx_ws_is_cull_clip_edge_x_load_site(uint32_t pc);
++int  psx_ws_is_cull_blez_site(uint32_t pc);
+ uint32_t psx_ws_clip_edge_width(void);
+ uint32_t psx_ws_cull_keep_result(uint32_t vanilla, uint32_t forced);
+ int psx_ws_cull_keep_site(uint32_t pc, uint32_t instr, uint32_t vanilla,
+@@ -475,6 +479,9 @@ int  psx_ws_cull_bltz(uint32_t v);
+ /* [widescreen.cull] bgez_sites: `bgez SX, keep` keeps while SX >= -margin
+  * (the exact partner of bltz_sites; see ws_cull_edge.h). Identity at 4:3. */
+ int  psx_ws_cull_bgez(uint32_t v);
++/* [widescreen.cull] blez_sites: `blez SX, reject` is taken only while
++ * SX <= -margin (see ws_cull_edge.h). Identity at 4:3. */
++int  psx_ws_cull_blez(uint32_t v);
+ /* [widescreen.cull] clip_edge_x_load_sites: a loaded screen-X clip bound of 0
+  * becomes -margin and one of `w` becomes w+margin; interior bounds and 4:3
+  * are unchanged (see ws_cull_edge.h). */
+diff --git a/runtime/include/overlay_dispatch_preamble.c.inc b/runtime/include/overlay_dispatch_preamble.c.inc
+index 430f8ad4..773f2bf2 100644
+--- a/runtime/include/overlay_dispatch_preamble.c.inc
++++ b/runtime/include/overlay_dispatch_preamble.c.inc
+@@ -285,6 +285,11 @@ int psx_ws_cull_bgez(uint32_t v) {
+ uint32_t psx_ws_clip_edge_x(uint32_t v, uint32_t w) {
+     return psx_ws_clip_edge_x_value(v, w, psx_ws_x_margin());
+ }
++/* [widescreen.cull] blez_sites, emitted at a listed address whose
++ * instruction matches in overlay code. Same math as gpu.c. */
++int psx_ws_cull_blez(uint32_t v) {
++    return psx_ws_cull_blez_value((int32_t)v, psx_ws_x_margin());
++}
+ /* [widescreen.cull] screen_x_sites on `lui`, `bltz` and `bgez` (a screen X in
+  * the high half of a register). Emitted in overlay code at a listed address
+  * whose instruction matches, so the shard must define them. Same math as
+diff --git a/runtime/include/ws_cull_edge.h b/runtime/include/ws_cull_edge.h
+index 3a9fb2fc..15e8357b 100644
+--- a/runtime/include/ws_cull_edge.h
++++ b/runtime/include/ws_cull_edge.h
+@@ -34,6 +34,15 @@
+  * so interior viewports keep their vanilla culls while full-width viewports
+  * widen on each side that touches the display edge.
+  *
++ * blez_sites -- a point test whose left edge is `SX <= 0`:
++ *
++ *     lh    sx, ...
++ *     blez  sx, offscreen ; vanilla: on screen only from x = 1
++ *     ...                 ; right edge: slt against a loaded W
++ *
++ * Taken only while SX <= -m, so a point in the revealed left band counts as
++ * on screen. Pair the right-edge load with clip_edge_x_load_sites.
++ *
+  * screen_x_sites on `lui`, `bltz` and `bgez` -- a screen X kept in the
+  * high half of a register (`SX << 16`), as a renderer does when it tests the
+  * sign of differences and masks whole points at once:
+@@ -96,6 +105,14 @@ static inline int psx_ws_cull_bgez_value(int32_t v, int32_t m)
+     return v >= -(m > 0 ? m : 0);
+ }
+ 
++/* blez predicate (1 = branch taken = reject) for a signed screen X: the
++ * left-edge reject `blez SX, reject` (vanilla: SX <= 0) is taken only while
++ * SX <= -m. */
++static inline int psx_ws_cull_blez_value(int32_t v, int32_t m)
++{
++    return v <= -(m > 0 ? m : 0);
++}
++
+ /* Widened clip bound. `v` is the loaded value as the guest sees it
+  * (sign-extended for lh, zero-extended for lhu). The result is a signed
+  * 32-bit screen X in two's complement. */
+diff --git a/runtime/src/dirty_ram_interp.c b/runtime/src/dirty_ram_interp.c
+index 02d718ea..e412c44c 100644
+--- a/runtime/src/dirty_ram_interp.c
++++ b/runtime/src/dirty_ram_interp.c
+@@ -2348,7 +2348,11 @@ static int exec_one_fetched_inner(CPUState *cpu, uint32_t pc, uint32_t insn,
+         return 1;
+     }
+     case 0x06: { /* BLEZ */
+-        int taken = ws_branch_keep(pc, (int32_t)cpu->gpr[rs] <= 0);
++        /* Explicit [widescreen.cull] blez_sites: a point test's left-edge
++         * reject, taken only while SX <= -margin. Identity at 4:3. */
++        int taken = ws_branch_keep(pc, psx_ws_is_cull_blez_site(pc)
++                                           ? psx_ws_cull_blez(cpu->gpr[rs])
++                                           : (int32_t)cpu->gpr[rs] <= 0);
+         taken = psx_ws_nclip_branch(pc, insn, (int32_t)cpu->gpr[rs], taken);
+         exec_delay_slot(cpu, pc + 4);
+         cosim_exec_one_transfer_hook(pc + 4);
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index 144a1b10..3e338042 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -839,6 +839,7 @@ WS_EXPLICIT_LIST(bltz);
+ WS_EXPLICIT_LIST(bgez);
+ WS_EXPLICIT_LIST(branch_keep);
+ WS_EXPLICIT_LIST(clip_edge_x_load);
++WS_EXPLICIT_LIST(blez);
+ WS_EXPLICIT_LIST(screen_x);
+ static uint32_t ws_clip_edge_width = 320;
+ 
+@@ -998,6 +999,20 @@ int psx_ws_is_cull_clip_edge_x_load_site(uint32_t pc) {
+                             ws_explicit_clip_edge_x_load_n, pc);
+ }
+ uint32_t psx_ws_clip_edge_width(void) { return ws_clip_edge_width; }
++/* [widescreen.cull] blez_sites for interpreted code. Native code compiles
++ * the same list in (code_generator.cpp). */
++void gpu_ws_set_blez_cull_sites(const uint32_t *sites, int nsites) {
++    ws_explicit_blez_n = ws_explicit_store(ws_explicit_blez_sites, sites,
++                                           nsites, "blez_sites");
++}
++int psx_ws_is_cull_blez_site(uint32_t pc) {
++    return ws_explicit_site(ws_explicit_blez_sites, ws_explicit_blez_n, pc);
++}
++/* [widescreen.cull] blez_sites: `blez SX, reject` is taken only while
++ * SX <= -margin. Returns the branch predicate. Identity at margin 0 (4:3). */
++int psx_ws_cull_blez(uint32_t v) {
++    return psx_ws_cull_blez_value((int32_t)v, psx_ws_x_margin());
++}
+ /* [widescreen.cull] bgez_sites: `bgez SX, keep` keeps while SX >= -margin.
+  * Returns the branch predicate. Identity at margin 0 (4:3). */
+ int psx_ws_cull_bgez(uint32_t v) {
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 734ada4c..4b2b8f5a 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -20238,6 +20238,8 @@ int main(int argc, char** argv) {
+                 gc.ws_cull_clip_edge_x_load_sites.data(),
+                 (int)gc.ws_cull_clip_edge_x_load_sites.size(),
+                 PSXRecompV4::ws_cull_clip_edge_width(gc));
++            gpu_ws_set_blez_cull_sites(
++                gc.ws_cull_blez_sites.data(), (int)gc.ws_cull_blez_sites.size());
+             {
+                 std::vector<uint32_t> addresses, expected, results;
+                 addresses.reserve(gc.ws_cull_keep_sites.size());
+diff --git a/runtime/tests/test_deferred_switch_interp_spin.c b/runtime/tests/test_deferred_switch_interp_spin.c
+index 0a495929..9795787c 100644
+--- a/runtime/tests/test_deferred_switch_interp_spin.c
++++ b/runtime/tests/test_deferred_switch_interp_spin.c
+@@ -98,6 +98,7 @@ int psx_mod_try_function_replacement(CPUState *cpu, uint32_t addr) { (void)cpu;
+ #define NO_WS_SITE(name) int name(uint32_t pc) { (void)pc; return 0; }
+ NO_WS_SITE(psx_ws_is_backdrop_site)
+ NO_WS_SITE(psx_ws_is_cull_bgez_site)
++NO_WS_SITE(psx_ws_is_cull_blez_site)
+ NO_WS_SITE(psx_ws_is_cull_bias_lower_site)
+ NO_WS_SITE(psx_ws_is_cull_bias_site)
+ NO_WS_SITE(psx_ws_is_cull_bltz_site)
+diff --git a/runtime/tests/test_ws_cull_edge_interp.c b/runtime/tests/test_ws_cull_edge_interp.c
+index b669d328..05aaa604 100644
+--- a/runtime/tests/test_ws_cull_edge_interp.c
++++ b/runtime/tests/test_ws_cull_edge_interp.c
+@@ -1,6 +1,6 @@
+ /* Explicit [widescreen.cull] sites in the dirty-RAM interpreter.
+  *
+- * Native code compiles bltz_sites, bgez_sites, branch_keep_sites and
++ * Native code compiles bltz_sites, bgez_sites, blez_sites, branch_keep_sites and
+  * clip_edge_x_load_sites in (ws_cull_edge_codegen_test covers the emit). A
+  * listed site that runs from dirty RAM goes through dirty_ram_interp.c
+  * instead, which looks the PC up in gpu.c's sorted explicit-site store. This
+@@ -347,6 +347,7 @@ static void test_interpreter(void) {
+     const uint32_t bltz_x_site = CODE + 0x090;
+     const uint32_t sltiu_x_plain = CODE + 0x170;
+     const uint32_t sltu_x_site = CODE + 0x0A0, sltu_x_plain = CODE + 0x1A0;
++    const uint32_t blez_x_site = CODE + 0x0B0;
+ 
+     const uint32_t bgez = i_type(0x01, V0, 0x01, 3);  /* bgez v0,+3 */
+     const uint32_t bltz = i_type(0x01, V0, 0x00, 3);  /* bltz v0,+3 */
+@@ -366,6 +367,8 @@ static void test_interpreter(void) {
+     gpu_ws_set_branch_cull_sites(bltz_l, 1, bgez_l, 1, keep_l, 2);
+     gpu_ws_set_clip_edge_x_load_sites(clip_l, 3, 320);
+     gpu_ws_set_cull_screen_x_sites(screen_x_l, 4);
++    const uint32_t blez_l[] = { blez_x_site };
++    gpu_ws_set_blez_cull_sites(blez_l, 1);
+ 
+     for (int pass = 0; pass < 2; pass++) {
+         const int m = pass ? 53 : 0;
+@@ -437,6 +440,18 @@ static void test_interpreter(void) {
+               "blez keep site, m=%d", m);
+         CHECK(branch_taken(&cpu, blez_plain, blez), "unlisted blez, m=%d", m);
+ 
++        /* blez_sites: a point test's left-edge reject moves to x <= -m. */
++        cpu.gpr[A0] = 0;
++        CHECK(branch_taken(&cpu, blez_x_site, blez) == (m == 0),
++              "blez site, x=0, m=%d", m);
++        cpu.gpr[A0] = (uint32_t)-53;
++        CHECK(branch_taken(&cpu, blez_x_site, blez), "blez site, x=-53, m=%d", m);
++        cpu.gpr[A0] = (uint32_t)-52;
++        CHECK(branch_taken(&cpu, blez_x_site, blez) == (m == 0),
++              "blez site, x=-52, m=%d", m);
++        cpu.gpr[A0] = 1;
++        CHECK(!branch_taken(&cpu, blez_x_site, blez), "blez site, x=1, m=%d", m);
++
+         /* clip_edge_x_load: edges move out, interior bounds stay. */
+         const uint32_t bound = 0x80100000u;
+         cpu.gpr[A0] = bound - 0x70u;

@@ -1,0 +1,31 @@
+{
+  "cue_path": "disc/DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).cue",
+  "cue_name": "DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).cue",
+  "bin_name": "DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).bin",
+  "track_count": 1,
+  "data_track_size": 372935472,
+  "data_track_md5": "0ca19b879a8938cc3367030676883370",
+  "data_track_sha1": "a6a675c79dd6cc6020b721add89bcbe4bb1dc2d5",
+  "data_track_crc32": "a7d0c7ea",
+  "boot_exe": "SLUS_006.58",
+  "serial": "SLUS-00658",
+  "serial_exe": "SLUS_006.58",
+  "volume_id": "DEADBALLZONE",
+  "display_name": "DBZ Dead Ball Zone",
+  "load_address": "0x80010000",
+  "entry_pc": "0x80011904",
+  "text_size": "0x00019800",
+  "stack_base": "0x801FFFF0",
+  "require_cue": true,
+  "required_disc_fp": "149cd7a8348dca7acf73882666fa6185e239a870c2653bfb335e85d7bd6fde40",
+  "boot_exe_sha256": "2ce0079ece22d66f673a82d42d6a72553b07d4186e13be298ce3495263e12411",
+  "seed_count": 120,
+  "warnings": [
+    "cue has only 1 TRACK \u2014 Track-01-only dumps fail multi-track netplay/catalog gates; prefer a full Redump cue."
+  ],
+  "notes": [
+    "entry_pc/load_address/text_size/stack_base taken from PS-X EXE header.",
+    "seeds are first-pass boot-EXE JAL targets (+ entry); expect to grow as overlays / runtime paths are discovered.",
+    "required_disc_fp is psxrecomp-toc-v1 (matches runtime DiscIdentity)."
+  ]
+}

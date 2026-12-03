@@ -1,0 +1,208 @@
+{
+  "schema": "psxrecomp AOT methods v1",
+  "game_id": "SLUS-00658",
+  "static_output": "generated/overlays_static.c",
+  "disc_hashes": {
+    "sha256": "f9d6f9a03b004bc05396593025671869ac55d301e186bb44fcd8dd1630d4fe1a"
+  },
+  "prepared_files": [
+    {
+      "name": "PREPARED/GAME.EXE",
+      "method": "rnc_propack",
+      "source": {
+        "file": "DBZ/GAME.PAK",
+        "file_offset": "0x0"
+      },
+      "consumed": "0xAB5F5",
+      "source_sha256": "eca147e4fcf2039834580baa5b7bc80ff233e62d98865cf5ebbf5c9621f3f997",
+      "size": "0x193800",
+      "sha256": "ef8811b9356055ef21e612ee148d85ea11f45f0e8f1153b846f4bc4e8c207a04"
+    },
+    {
+      "name": "PREPARED/GAME_LOCK30.IMG",
+      "method": "guarded_words",
+      "source": {
+        "file": "PREPARED/GAME.EXE",
+        "file_offset": "0x800"
+      },
+      "base": "0x80020000",
+      "words": [
+        {
+          "address": "0x80022994",
+          "expected": "0x0C017A6C",
+          "replace": "0x0C017022"
+        },
+        {
+          "address": "0x8005C088",
+          "expected": "0x00000000",
+          "replace": "0x27BDFFE8"
+        },
+        {
+          "address": "0x8005C08C",
+          "expected": "0x00000000",
+          "replace": "0xAFBF0010"
+        },
+        {
+          "address": "0x8005C090",
+          "expected": "0x00000000",
+          "replace": "0x0C017A6C"
+        },
+        {
+          "address": "0x8005C094",
+          "expected": "0x00000000",
+          "replace": "0x3C08800B"
+        },
+        {
+          "address": "0x8005C098",
+          "expected": "0x00000000",
+          "replace": "0x8508FA1A"
+        },
+        {
+          "address": "0x8005C09C",
+          "expected": "0x00000000",
+          "replace": "0x8FBF0010"
+        },
+        {
+          "address": "0x8005C0A0",
+          "expected": "0x00000000",
+          "replace": "0x15000003"
+        },
+        {
+          "address": "0x8005C0A4",
+          "expected": "0x00000000",
+          "replace": "0x27BD0018"
+        },
+        {
+          "address": "0x8005C0A8",
+          "expected": "0x00000000",
+          "replace": "0x08018561"
+        },
+        {
+          "address": "0x8005C0AC",
+          "expected": "0x00000000",
+          "replace": "0x24040002"
+        },
+        {
+          "address": "0x8005C0B0",
+          "expected": "0x00000000",
+          "replace": "0x03E00008"
+        },
+        {
+          "address": "0x8005C0B4",
+          "expected": "0x00000000",
+          "replace": "0x00000025"
+        }
+      ],
+      "consumed": "0x193000",
+      "source_sha256": "ac7c904ffdb5c19d4622743faa57232c9506441c88a1b50b65e0e90e1452c14b",
+      "size": "0x193000",
+      "sha256": "3dd6cd3033d2a428811cc3b1a7e9c43250eb12a96feea129dbc33680229c3464",
+      "reason": "GAME.EXE with game.toml [[code_patch]] match_30fps_lock applied (same words; tools/check_code_patches.py keeps them equal), so the static build also carries the patched variant of the two guard regions it changes."
+    }
+  ],
+  "checks": [
+    {
+      "method": "words",
+      "file": "SLUS_006.58",
+      "file_offset": "0x800",
+      "base": "0x80010000",
+      "reason": "Boot loader places both programs: GAME.PAK is read to 0x80129800 and RNC-unpacked to 0x80020000 (lui/ori a0, jal RncUnpack, lui a1); the PS-X EXE text is moved down from 0x80020800 to t_addr (ori s3,0x800); then Exec.",
+      "values": {
+        "0x80010DAC": "0x3C048012",
+        "0x80010DB0": "0x34849800",
+        "0x80010DB4": "0x0C004494",
+        "0x80010DB8": "0x3C058002",
+        "0x80010E78": "0x36730800",
+        "0x80010C30": "0x0C0052E8"
+      }
+    }
+  ],
+  "generic_exclude_files": [
+    {
+      "files": [
+        "DBZ/FEND.EXE"
+      ],
+      "reason": "The profile owns FEND.EXE through a bounded fixed_address_extents image (code run only). The generic detector would otherwise treat the whole 1.6 MB PS-X EXE, data included, as one image with ~27,700 heuristic dispatch entries, which explodes the static build into ~26,000 isolated fragments."
+    }
+  ],
+  "images": [
+    {
+      "method": "fixed_address_extents",
+      "allow_missing": true,
+      "entries": [
+        "0x80053440"
+      ],
+      "extents": [
+        {
+          "file": "DBZ/FEND.EXE",
+          "file_offset": "0x800",
+          "base": "0x80020000",
+          "address": "0x80025978",
+          "size": "0x3ECE8",
+          "load_addr": "0x80025978",
+          "sha256": "d6aa3e240331825c0703cd36f5e5e9eb703395fed1d7e4a5e929d74abaff3c2a",
+          "reason": "FEND.EXE (front end) code run: first prologue after the .rdata strings to the last jr $ra + delay slot; data and BSS follow."
+        }
+      ]
+    },
+    {
+      "method": "fixed_address_extents",
+      "allow_missing": true,
+      "entries": [
+        "0x80021D5C"
+      ],
+      "extents": [
+        {
+          "file": "PREPARED/GAME.EXE",
+          "file_offset": "0x800",
+          "base": "0x80020000",
+          "address": "0x80021D5C",
+          "size": "0x4916C",
+          "load_addr": "0x80021D5C",
+          "sha256": "59ea44ab0d8f1a2ea392cb942ccaa853edb5d294ede5ae065496b4ce8d579c45",
+          "reason": "GAME.EXE (in-game, unpacked from GAME.PAK) code run: EXE entry after the leading pointer tables to the last jr $ra + delay slot; data and BSS follow."
+        }
+      ]
+    },
+    {
+      "method": "fixed_address_extents",
+      "allow_missing": true,
+      "entries": [
+        "0x80022328"
+      ],
+      "extents": [
+        {
+          "file": "PREPARED/GAME_LOCK30.IMG",
+          "file_offset": "0x0",
+          "base": "0x80020000",
+          "address": "0x80022328",
+          "size": "0x8B8",
+          "load_addr": "0x80022328",
+          "sha256": "83e58f081f90974e2e28ab24a8b7df255d9dc6881504d8c25017f2e5f3554e54",
+          "reason": "Match frame routine's function (stock guard region 0x80022328+0x8B8) with jal DrawSync -> jal 0x8005C088."
+        }
+      ]
+    },
+    {
+      "method": "fixed_address_extents",
+      "allow_missing": true,
+      "entries": [
+        "0x8005C088"
+      ],
+      "extents": [
+        {
+          "file": "PREPARED/GAME_LOCK30.IMG",
+          "file_offset": "0x0",
+          "base": "0x80020000",
+          "address": "0x8005C088",
+          "size": "0x30",
+          "load_addr": "0x8005C088",
+          "sha256": "751d1c5ce6c02fbd28ae75bce3bd279cd3b223b8fb2d5744c876b22e2dbf4bda",
+          "reason": "The lock stub written into GAME's object padding (12 words: DrawSync(0), then VSync(2) as a tail call unless GAME's replay flag 0x800AFA1A is set; ends with jr ra + delay slot). Stock variants of the neighbouring code keep padding-free guards, except two interrupt-resume fragments (0x8005C040, 0x8005C078) whose stock guard spans the padding."
+        }
+      ]
+    }
+  ],
+  "expected_records": 4,
+  "strict_bounds": true
+}

@@ -1,0 +1,762 @@
+# DBZ Dead Ball Zone — progressive symbol map (partial decomp)
+# Discover → label here → manipulate via PSX_FN_* (tools/sync_symbols.py).
+# Gate emit=true only when the entry is safe to own for AOT / host hooks.
+# See psxrecomp/docs/SYMBOLS.md.
+
+[[func]]
+pc = 0x80011904
+name = "BootEntry"
+emit = false
+status = "guessed"
+note = "SYSTEM.CNF / EXE entry PC (probe seed)"
+
+# --- PsyQ library + identified loader routines (tools/psyq_to_project.py) ---
+
+[[func]]
+pc = 0x80010BAC
+name = "ExecLoadedProgram"
+emit = false
+status = "guessed"
+note = "stops RCnts/callbacks, Exec(exec struct), then CdInit; returns to loader loop"
+
+[[func]]
+pc = 0x80010C50
+name = "ReadProgramFile"
+emit = false
+status = "guessed"
+note = "reads FEND.EXE to 0x80020000 or GAME.PAK to 0x80129800 (VSync retry loop)"
+
+[[func]]
+pc = 0x80010D58
+name = "UnpackOrMoveProgram"
+emit = false
+status = "guessed"
+note = "GAME: RNC-unpack 0x80129800->0x80020000; copies EXE header to exec struct; moves text to t_addr"
+
+[[func]]
+pc = 0x80011250
+name = "RncUnpack"
+emit = false
+status = "guessed"
+note = "RNC method 2 unpack(src, dst); used for the loading TIM and GAME.PAK"
+
+[[func]]
+pc = 0x800118FC
+name = "__main"
+emit = false
+status = "confirmed"
+note = "PsyQ 8MBYTE.OBJ:8MBYTE.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011928
+name = "stup1"
+emit = false
+status = "confirmed"
+note = "PsyQ 8MBYTE.OBJ:8MBYTE.OBJ (signature match)"
+
+[[func]]
+pc = 0x800119A4
+name = "stup0"
+emit = false
+status = "confirmed"
+note = "PsyQ 8MBYTE.OBJ:8MBYTE.OBJ (signature match)"
+
+[[func]]
+pc = 0x800119C0
+name = "CdInit"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:EVENT.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011B10
+name = "CdStatus"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011B20
+name = "CdMode"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011B30
+name = "CdLastCom"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011B40
+name = "CdLastPos"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011B4C
+name = "CdReset"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011BB8
+name = "CdFlush"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011BD8
+name = "CdSetDebug"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011BEC
+name = "CdComstr"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011C20
+name = "CdIntstr"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011C54
+name = "CdSync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011C74
+name = "CdReady"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011C94
+name = "CdSyncCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011CA8
+name = "CdReadyCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011CBC
+name = "CdControl"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011DF8
+name = "CdControlF"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80011F2C
+name = "CdControlB"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80012078
+name = "CdMix"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80012098
+name = "CdGetSector"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800120B8
+name = "CdGetSector2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800120D8
+name = "CdDataCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800120FC
+name = "CdDataSync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001211C
+name = "CdIntToPos"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80012220
+name = "CdPosToInt"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800127FC
+name = "CD_sync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80012A7C
+name = "CD_ready"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80012D44
+name = "CD_cw"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80013150
+name = "CD_vol"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800131D8
+name = "CD_flush"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800132AC
+name = "CD_initvol"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001339C
+name = "CD_initintr"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800133E8
+name = "CD_init"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800135C8
+name = "CD_datasync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80013730
+name = "CD_getsector"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80013830
+name = "CD_getsector2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001391C
+name = "CD_set_test_parmnum"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:BIOS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80013A00
+name = "CdSearchFile"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:ISO9660.OBJ (signature match)"
+
+[[func]]
+pc = 0x800148A4
+name = "CdReadBreak"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:CDREAD.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014930
+name = "CdRead"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:CDREAD.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014A30
+name = "CdReadSync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:CDREAD.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014AF8
+name = "CdReadCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:CDREAD.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014B0C
+name = "CdReadMode"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBCD.LIB:CDREAD.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014BE0
+name = "SetRCnt"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBAPI.LIB:COUNTER.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014C7C
+name = "GetRCnt"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBAPI.LIB:COUNTER.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014CB4
+name = "StartRCnt"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBAPI.LIB:COUNTER.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014CE4
+name = "StopRCnt"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBAPI.LIB:COUNTER.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014D18
+name = "ResetRCnt"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBAPI.LIB:COUNTER.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014DA4
+name = "PCread"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBSN.LIB:READ.OBJ (signature match)"
+
+[[func]]
+pc = 0x80014E7C
+name = "VSync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:VSYNC.OBJ (signature match)"
+
+[[func]]
+pc = 0x800150AC
+name = "ResetCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x800150DC
+name = "InterruptCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001510C
+name = "DMACallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001513C
+name = "VSyncCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015170
+name = "VSyncCallbacks"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x800151A0
+name = "StopCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x800151D0
+name = "RestartCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015200
+name = "CheckCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015210
+name = "GetIntrMask"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015228
+name = "SetIntrMask"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR.OBJ (signature match)"
+
+[[func]]
+pc = 0x800157DC
+name = "startIntrVSync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR_VB.OBJ (signature match)"
+
+[[func]]
+pc = 0x800158FC
+name = "startIntrDMA"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBETC.LIB:INTR_DMA.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015BCC
+name = "LoadTPage"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:EXT.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015CB4
+name = "LoadClut"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:EXT.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015D18
+name = "LoadClut2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:EXT.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015D7C
+name = "SetDefDrawEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:EXT.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015E30
+name = "SetDefDispEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:EXT.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015E6C
+name = "ResetGraph"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80015FE0
+name = "SetGraphDebug"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001603C
+name = "SetGraphQueue"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800160E0
+name = "GetGraphDebug"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800160F0
+name = "DrawSyncCallback"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016150
+name = "SetDispMask"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800161E8
+name = "DrawSync"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001636C
+name = "ClearImage"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800163FC
+name = "ClearImage2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016494
+name = "LoadImage"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800164F4
+name = "StoreImage"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016554
+name = "MoveImage"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001660C
+name = "ClearOTag"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800166D4
+name = "ClearOTagR"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016780
+name = "DrawPrim"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800167DC
+name = "DrawOTag"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001684C
+name = "PutDrawEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001690C
+name = "DrawOTagEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800169E4
+name = "GetDrawEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016A18
+name = "PutDispEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016F10
+name = "GetDispEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016F44
+name = "GetODE"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016F74
+name = "SetTexWindow"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80016FAC
+name = "SetDrawArea"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001702C
+name = "SetDrawOffset"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x8001706C
+name = "SetPriority"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80017094
+name = "SetDrawStp"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x800170BC
+name = "SetDrawMode"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80017110
+name = "SetDrawEnv"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80018A10
+name = "LoadImage2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80018AFC
+name = "StoreImage2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80018BE8
+name = "MoveImage2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80018D2C
+name = "DrawOTag2"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:SYS.OBJ (signature match)"
+
+[[func]]
+pc = 0x80018E8C
+name = "GetTPage"
+emit = false
+status = "confirmed"
+note = "PsyQ LIBGPU.LIB:P00.OBJ (signature match)"

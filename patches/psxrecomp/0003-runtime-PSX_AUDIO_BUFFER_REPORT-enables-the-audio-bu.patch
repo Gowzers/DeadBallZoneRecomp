@@ -1,0 +1,55 @@
+From 7db285610816246842476831754de190f9464a80 Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 03/11] runtime: PSX_AUDIO_BUFFER_REPORT enables the
+ audio-buffer diagnostics line
+
+The per-second audio-buffer line (bridge fill, underruns, overflow drops)
+was reachable only through the audio-sync mod, so a Release build could not
+measure its own audio latency. PSX_AUDIO_BUFFER_REPORT=1 enables the same
+line independently. The line also reports pushed/pulled frame totals and
+the applied DRC ratio correction, so production vs. consumption balance is
+visible directly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/main.cpp | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 1f6a76a5..ca29c054 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -9952,7 +9952,15 @@ extern "C" int psx_mod_read_digital_pad(uint32_t player,PSXModDigitalPadReader *
+  * are process-lifetime totals; underruns are depletion episodes, overflow is
+  * dropped frames, and closes do not include driver-internal resets. */
+ static void audio_buffer_diagnostics_tick() {
+-    if (!psx_audio_sync_diagnostics() || !sdl_audio_device || !s_drc_ready) return;
++    /* PSX_AUDIO_BUFFER_REPORT=1 enables the same line without the audio-sync
++     * mod, so a shipped Release build can measure its own audio latency
++     * (bridge fill) and production/consumption balance over time. */
++    static int env_report = -1;
++    if (env_report < 0) {
++        const char *e = std::getenv("PSX_AUDIO_BUFFER_REPORT");
++        env_report = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    if (!(psx_audio_sync_diagnostics() || env_report) || !sdl_audio_device || !s_drc_ready) return;
+     static uint64_t previous = 0;
+     const uint64_t now = SDL_GetPerformanceCounter();
+     const uint64_t freq = SDL_GetPerformanceFrequency();
+@@ -9962,11 +9970,13 @@ static void audio_buffer_diagnostics_tick() {
+     const double fill = rab_fill_ms(&s_drc), active = s_drc.cfg.target_ms;
+     const rab_stats stats = s_drc.stats;
+     psx_sdl_audio_unlock(sdl_audio_device);
+-    std::fprintf(stderr, "audio-buffer time_ms=%.1f configured_target_ms=%d active_target_ms=%.1f fill_ms=%.2f underruns=%llu overflow_frames=%llu device_closes=%llu stream_clears=%llu bridge_initializations=%llu\n",
++    std::fprintf(stderr, "audio-buffer time_ms=%.1f configured_target_ms=%d active_target_ms=%.1f fill_ms=%.2f underruns=%llu overflow_frames=%llu device_closes=%llu stream_clears=%llu bridge_initializations=%llu pushed_frames=%llu pulled_frames=%llu correction=%.5f\n",
+         now * 1000.0 / freq, psx_audio_sync_target(180), active, fill,
+         (unsigned long long)stats.underrun_events, (unsigned long long)stats.overflow_drops,
+         (unsigned long long)audio_host_closes, (unsigned long long)audio_stream_clears,
+-        (unsigned long long)audio_bridge_inits);
++        (unsigned long long)audio_bridge_inits,
++        (unsigned long long)stats.pushed_frames, (unsigned long long)stats.pulled_frames,
++        stats.last_correction);
+ }
+ 
+ /* ---- Player replays (replay_session.h): the host side of playback ----

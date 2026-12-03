@@ -1,0 +1,26 @@
+# Match pause / unpause: language select -> TUSSLE -> team select -> weapon setup -> match,
+# then pause at 8900 (START) and continue at 9100 (START again).
+# Same presses as match_clock.txt up to the kickoff (match ~7420).
+# Used for the widescreen HUD check (docs/widescreen.md): the HUD must not
+# show at its 4:3 position for a frame around the pause and unpause edges.
+# Run through tools/scripted_run.py: fresh blank memory cards, never saves/ (W5).
+4500 CROSS
+4506 -
+5200 CROSS
+5206 -
+5600 CROSS
+5606 -
+5800 CROSS
+5806 -
+6000 CROSS
+6006 -
+6200 CROSS
+6206 -
+6400 CROSS
+6406 -
+7400 CROSS
+7406 -
+8900 START
+8906 -
+9100 START
+9106 -

@@ -1,0 +1,48 @@
+# Normalize text to LF in the repo and in every checkout (including Windows), so tools
+# and the framework's CMake-read file hashes see identical bytes on every platform.
+* text=auto eol=lf
+
+# Explicit text types we use
+*.c       text eol=lf
+*.h       text eol=lf
+*.cpp     text eol=lf
+*.py      text eol=lf
+*.md      text eol=lf
+*.txt     text eol=lf
+*.tsv     text eol=lf
+*.toml    text eol=lf
+*.json    text eol=lf
+*.ranges  text eol=lf
+*.cmake   text eol=lf
+CMakeLists.txt text eol=lf
+*.sh      text eol=lf
+*.svg     text eol=lf
+
+# Windows-only scripts keep CRLF if we ever add them
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf
+
+# Patches must stay byte-exact for `git am`
+*.patch   -text
+
+# Binaries: never touch
+*.png     binary
+*.jpg     binary
+*.ico     binary
+*.wav     binary
+*.bin     binary
+*.cue     -text
+*.iso     binary
+*.exe     binary
+*.dll     binary
+*.so      binary
+*.a       binary
+*.lib     binary
+*.zip     binary
+*.gz      binary
+*.xz      binary
+*.zst     binary
+*.7z      binary
+*.tar     binary
+*.pdf     binary

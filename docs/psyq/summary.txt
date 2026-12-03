@@ -1,0 +1,35 @@
+5471 distinct object signatures, 5150 usable
+
+=== SLUS_006.58: 23 library objects, 0x7580 bytes (28.8% of text); rejected as multi-address: LIBAPI.LIB:SEND.OBJ, LIBC2.LIB:ATOI_1.OBJ, LIBCD.LIB:S_008.OBJ, LIBCD.LIB:S_012.OBJ, LIBCD.LIB:S_013.OBJ, LIBCD.LIB:S_021.OBJ, LIBCD.LIB:S_022.OBJ, LIBCD.LIB:S_024.OBJ, LIBDS.LIB:D2_001.OBJ, LIBDS.LIB:D2_003.OBJ, LIBDS.LIB:D3_002.OBJ, LIBDS.LIB:D3_003.OBJ, LIBDS.LIB:D3_004.OBJ, LIBETC.LIB:PADSTOP.OBJ, LIBGS.LIB:GS_106.OBJ, LIBSN.LIB:_OP_VDEL.OBJ, LIBSN.LIB:_OP_VNEW.OBJ, LIBSND.LIB:SCNOFF.OBJ, LIBSND.LIB:SSNOFF.OBJ, LIBSND.LIB:SSQUIT.OBJ
+  8MBYTE.OBJ         1 strong objs  consistent with 2.6.0, 3.0.0, 3.3.0, 3.4.0, 3.5.0, 3.6.1.0, 3.6.1.1, 3.7.0, 4.0.0, 4.1.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBAPI.LIB         1 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBCD.LIB          5 strong objs  consistent with 4.3.0
+  LIBETC.LIB         4 strong objs  consistent with 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBGPU.LIB         3 strong objs  consistent with 4.2.0, 4.3.0
+  LIBSN.LIB          2 strong objs  consistent with 3.3.0, 3.4.0, 3.5.0, 3.6.1.0, 3.6.1.1, 3.7.0, 4.0.0, 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0
+
+=== FEND.EXE: 115 library objects, 0x10da0 bytes (4.1% of text); rejected as multi-address: LIBAPI.LIB:SEND.OBJ, LIBC2.LIB:ATOI_1.OBJ, LIBCD.LIB:S_008.OBJ, LIBCD.LIB:S_012.OBJ, LIBCD.LIB:S_013.OBJ, LIBCD.LIB:S_021.OBJ, LIBCD.LIB:S_022.OBJ, LIBCD.LIB:S_024.OBJ, LIBDS.LIB:D2_001.OBJ, LIBDS.LIB:D2_003.OBJ, LIBDS.LIB:D3_002.OBJ, LIBDS.LIB:D3_003.OBJ, LIBDS.LIB:D3_004.OBJ, LIBETC.LIB:PADSTOP.OBJ, LIBGS.LIB:GS_008.OBJ, LIBGS.LIB:GS_009.OBJ, LIBGS.LIB:GS_106.OBJ, LIBSN.LIB:READ.OBJ, LIBSN.LIB:WRITE.OBJ, LIBSN.LIB:_OP_VDEL.OBJ, LIBSN.LIB:_OP_VNEW.OBJ, LIBSN.LIB:op_vdel.obj, LIBSN.LIB:op_vnew.obj, LIBSND.LIB:SCNOFF.OBJ, LIBSND.LIB:SSNOFF.OBJ, LIBSND.LIB:SSQUIT.OBJ
+  LIBAPI.LIB         5 strong objs  consistent with 4.2.0, 4.3.0, 4.4.0, 4.5.0
+  LIBC.LIB           2 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBC2.LIB          1 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBCARD.LIB        4 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0
+  LIBCD.LIB         14 strong objs  consistent with 4.3.0
+  LIBDS.LIB          1 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0
+  LIBETC.LIB         4 strong objs  consistent with 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBGPU.LIB         5 strong objs  consistent with 4.2.0, 4.3.0
+  LIBGS.LIB          1 strong objs  consistent with 3.0.0, 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBGTE.LIB        12 strong objs  consistent with 4.3.0
+  LIBPRESS.LIB       2 strong objs  consistent with 4.3.0, 4.4.0
+  LIBSND.LIB         2 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBSPU.LIB        22 strong objs  consistent with 4.3.0, 4.4.0, 4.5.0, 4.6.0
+  LIBTAP.LIB         1 strong objs  consistent with 3.7.0, 4.0.0, 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+
+=== GAME.EXE: 63 library objects, 0xc65c bytes (3.1% of text); rejected as multi-address: LIBAPI.LIB:SEND.OBJ, LIBC2.LIB:ATOI_1.OBJ, LIBCD.LIB:S_008.OBJ, LIBCD.LIB:S_012.OBJ, LIBCD.LIB:S_013.OBJ, LIBCD.LIB:S_021.OBJ, LIBCD.LIB:S_022.OBJ, LIBCD.LIB:S_024.OBJ, LIBDS.LIB:D2_001.OBJ, LIBDS.LIB:D2_003.OBJ, LIBDS.LIB:D3_002.OBJ, LIBDS.LIB:D3_003.OBJ, LIBDS.LIB:D3_004.OBJ, LIBETC.LIB:PADSTOP.OBJ, LIBGS.LIB:GS_008.OBJ, LIBGS.LIB:GS_009.OBJ, LIBGS.LIB:GS_106.OBJ, LIBSN.LIB:_OP_VDEL.OBJ, LIBSN.LIB:_OP_VNEW.OBJ, LIBSND.LIB:SCNOFF.OBJ, LIBSND.LIB:SSNOFF.OBJ, LIBSND.LIB:SSQUIT.OBJ, LIBSND.LIB:UT_ROFF.OBJ, LIBSPU.LIB:S_I.OBJ
+  LIBAPI.LIB         1 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBCD.LIB          5 strong objs  consistent with 4.1.0, 4.2.0
+  LIBETC.LIB         4 strong objs  consistent with 4.1.0, 4.2.0
+  LIBGPU.LIB         4 strong objs  consistent with 4.1.0
+  LIBGS.LIB          2 strong objs  consistent with 4.1.0, 4.2.0, 4.3.0, 4.4.0, 4.5.0, 4.6.0, 4.7.0
+  LIBGTE.LIB         9 strong objs  consistent with 4.1.0
+  LIBPAD.LIB         1 strong objs  consistent with 4.6.0, 4.7.0
+  LIBSPU.LIB        21 strong objs  consistent with 4.1.0, 4.2.0

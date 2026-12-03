@@ -1,0 +1,5 @@
+[submodule "psxrecomp"]
+	path = psxrecomp
+	url = https://github.com/Gowzers/psxrecomp.git
+	branch = dbz-local
+	ignore = dirty

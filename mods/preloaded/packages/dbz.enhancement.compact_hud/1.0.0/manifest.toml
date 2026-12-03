@@ -1,0 +1,33 @@
+format_version = 6
+id = "dbz.enhancement.compact_hud"
+version = "1.0.0"
+name = "Compact HUD"
+author = "DeadBallZoneRecomp"
+description = "Moves the match HUD up into the empty overscan margin and shortens its top band, so it covers less of the arena."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLUS-00658"
+
+[[feature]]
+id = "compact_hud"
+name = "Compact HUD"
+description = "On by default. Raises the team names, energy bars, scores and clock (and the kickoff weapon panels) to a small margin below the top edge, and shortens the translucent top band by the same amount. Works with and without widescreen. Turn off for the original layout."
+group = "Visual"
+default_enabled = true
+channel = "experimental"
+
+[[option]]
+feature = "compact_hud"
+id = "top_margin"
+label = "Top margin (pixels)"
+type = "integer"
+min = 0
+max = 22
+step = 1
+default = 6
+
+[[plugin]]
+feature = "compact_hud"
+id = "dbz.compact_hud"

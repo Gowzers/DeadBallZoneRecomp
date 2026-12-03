@@ -1,0 +1,1133 @@
+From 5dccb423049c90fb8ba1a848d3d6c1599f2157a4 Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 04/11] runtime: model GPU drawing time (PSX-SPX costs,
+ measured terms)
+
+Each accepted GP0 command now advances a GPU busy-until time, so guest code
+that waits for the GPU (DrawSync, GPUSTAT polls, the linked-list DMA end)
+sees drawing take time.
+
+Costs (runtime/include/gpu_draw_time.h, header-only, quarter CPU clocks)
+come from PSX-SPX (Martin Korth) "GPU Rendering Timings" and "GPU Texture
+Caching", new GPU: polygon setup (+textured, +Gouraud), per-scanline and
+per-pixel costs for polygons, rectangles and lines, fills, VRAM copies, a
+simulated 256-line texture cache and two-line CLUT cache. A polygon's setup
+may overlap the previous command's drawing, not start before it.
+
+Terms PSX-SPX gives no figure for are measured as a black box against
+DuckStation (a bench program run in both; only its timer readings are
+compared, no emulator source): a fixed time per drawing command (polygon
+50 clocks, rectangle 51, VRAM copy 51, line 62, fill 10) and the
+linked-list DMA cost per node (12 clocks per header, 10 more before a
+node's first payload word, then PSX-SPX's 1 clock per word), shared by the
+event walker, native frame submission and the host-draw budget. The bench
+found no extra time outside vblank, so none is modelled.
+
+A linked-list DMA completes (and raises its IRQ) only when the GPU has
+started the list's last command; the CPU is not halted meanwhile, as on
+hardware. GPUSTAT bit 26 reads busy until the GPU is idle. The CPU hold
+during a list walk counts a phase change as progress (the node setup
+event moves no word). The state is part of the GPU snapshot; the previous,
+12-byte-shorter layout still loads (as an idle GPU). Debug server:
+gpu_draw_time returns {cycle, busy_until, last_start}.
+
+Tests: gpu_draw_time_test (hand-computed PSX-SPX values plus the measured
+terms); the linked-list timing test and the native-submission fixture
+follow the node costs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/CMakeLists.txt                        |   4 +
+ runtime/include/dma_gpu_ll.h                  |  16 +
+ runtime/include/dma_host_draw.h               |   3 +-
+ runtime/include/gpu.h                         |   4 +
+ runtime/include/gpu_draw_time.h               | 425 ++++++++++++++++++
+ runtime/src/debug_server.c                    |  13 +
+ runtime/src/dma.c                             |  21 +-
+ runtime/src/dma_gpu_ll.c                      |   6 -
+ runtime/src/gpu.c                             | 112 ++++-
+ .../tests/test_dma_gpu_linked_list_timing.c   |  40 +-
+ .../tests/test_dma_gpu_native_submission.c    |  11 +-
+ runtime/tests/test_gpu_draw_time.c            | 125 ++++++
+ 12 files changed, 748 insertions(+), 32 deletions(-)
+ create mode 100644 runtime/include/gpu_draw_time.h
+ create mode 100644 runtime/tests/test_gpu_draw_time.c
+
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 2cddb1f6..e87c9ee6 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -1882,6 +1882,10 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
+     add_executable(ws_reveal_edge_test tests/test_ws_reveal_edge.c)
+     target_include_directories(ws_reveal_edge_test PRIVATE include)
+     add_test(NAME ws_reveal_edge_test COMMAND ws_reveal_edge_test)
++    # GPU drawing-time model (PSX-SPX rendering timings), header only.
++    add_executable(gpu_draw_time_test tests/test_gpu_draw_time.c)
++    target_include_directories(gpu_draw_time_test PRIVATE include)
++    add_test(NAME gpu_draw_time_test COMMAND gpu_draw_time_test)
+     # Reveal-edge quads through the real GP0 flat/textured quad handlers.
+     add_executable(ws_reveal_edge_exec_test
+         tests/test_ws_reveal_edge_exec.c
+diff --git a/runtime/include/dma_gpu_ll.h b/runtime/include/dma_gpu_ll.h
+index 7454a90e..66dd2022 100644
+--- a/runtime/include/dma_gpu_ll.h
++++ b/runtime/include/dma_gpu_ll.h
+@@ -7,6 +7,22 @@
+ extern "C" {
+ #endif
+ 
++/* Payload words cost one clock each (PSX-SPX "DMA Transfer Rates": DMA2 GPU
++ * 1 clk/word). PSX-SPX gives no per-node figure. Measured as a black box
++ * against DuckStation with tools/gpu_bench.py (sweep set): a chain of 4096
++ * empty nodes takes 11.99 clocks per node (header); 256 nodes of 1..16 NOP
++ * words take 22.1 + 1.47 per word, so a node with payload costs 10 clocks
++ * more before its first word. Header and payload reads remain separate
++ * events so guest writes can affect an active transfer before DMA reaches
++ * the changed word. */
++#define DMA_GPU_LL_HEADER_CYCLES 12u
++#define DMA_GPU_LL_SETUP_CYCLES  10u
++
++/* Guest clocks for one whole node of `words` payload words. */
++static inline uint32_t dma_gpu_ll_node_cycles(uint32_t words) {
++    return DMA_GPU_LL_HEADER_CYCLES + (words ? DMA_GPU_LL_SETUP_CYCLES + words : 0u);
++}
++
+ enum {
+     DMA_GPU_LL_PHASE_IDLE = 0,
+     DMA_GPU_LL_PHASE_HEADER = 1,
+diff --git a/runtime/include/dma_host_draw.h b/runtime/include/dma_host_draw.h
+index a1972950..eb2fe85a 100644
+--- a/runtime/include/dma_host_draw.h
++++ b/runtime/include/dma_host_draw.h
+@@ -31,7 +31,8 @@ static inline int dma_host_draw_drain(DMAGPULinkedList *s,
+     /* A whole immutable node can use one walker call. Stop exactly before
+      * the next header, even when its link points back to this same node. */
+     if(s->phase!=DMA_GPU_LL_PHASE_HEADER && s->payload_index>=words)return 0;
+-    uint32_t budget=s->phase==DMA_GPU_LL_PHASE_HEADER?words+1u:words-s->payload_index;
++    uint32_t budget=s->phase==DMA_GPU_LL_PHASE_HEADER?s->cycles_remaining+(words?DMA_GPU_LL_SETUP_CYCLES:0u)+words:
++                    s->phase==DMA_GPU_LL_PHASE_SETUP?s->cycles_remaining+words:words-s->payload_index;
+     dma_gpu_ll_advance(s,budget,ops,user);
+     return 1;
+ }
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index 875a06bc..656afabe 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -17,6 +17,10 @@ extern "C" {
+ 
+ void     gpu_init(void);
+ uint32_t gpu_read_gpustat(void);   /* 0x1F801814 read */
++/* GPU drawing time (guest cycles): when the GPU becomes idle, and when the
++ * newest accepted command started executing (a linked-list DMA ends then). */
++uint64_t gpu_draw_busy_until(void);
++uint64_t gpu_draw_last_start(void);
+ uint32_t gpu_read_gpuread(void);   /* 0x1F801810 read */
+ void     gpu_write_gp0(uint32_t val);  /* 0x1F801810 write */
+ void     gpu_write_gp1(uint32_t val);  /* 0x1F801814 write */
+diff --git a/runtime/include/gpu_draw_time.h b/runtime/include/gpu_draw_time.h
+new file mode 100644
+index 00000000..19a6a289
+--- /dev/null
++++ b/runtime/include/gpu_draw_time.h
+@@ -0,0 +1,425 @@
++#ifndef PSXRECOMP_GPU_DRAW_TIME_H
++#define PSXRECOMP_GPU_DRAW_TIME_H
++/* GPU drawing time: how long the PlayStation GPU takes to execute a GP0
++ * command, in 33.8688 MHz CPU clock cycles.
++ *
++ * Source: PSX-SPX (Martin Korth), "GPU Rendering Timings" and "GPU Texture
++ * Caching" (https://problemkaputt.de/psx-spx.htm#gpurenderingtimings).
++ * PSX-SPX states every value in CPU clock cycles. The figures used are the
++ * "new GPU" (208-pin) ones. No emulator source was used; emulators serve
++ * only as black-box references whose outputs are compared.
++ *
++ * Costs are kept in quarter clocks (PSX-SPX gives multiples of 0.25).
++ *
++ * Per command (all "per scanline" costs apply to rows inside the drawing
++ * area; rows outside it cost 1.00 for polygons and rectangles, 0 for lines):
++ *
++ *   polygon (each triangle; a quad is two): setup 10, +90 textured,
++ *     +150 Gouraud. Setup can overlap the previous command's drawing (but
++ *     not start before that drawing does), so it is returned separately
++ *     (GpuDtCost.setup_q).
++ *     scanline: no semi-transparency 1.00, plus for flat untextured spans
++ *     2.00 / 1.50 / 1.25 / 0.75 / 0.50 / 0 for widths 1 / 2 / 3 / 4-5 / 6-7
++ *     / >=8; semi + Gouraud/textured 2.00; semi + flat 5.25 + 3.75 per
++ *     16-pixel chunk.
++ *     pixel: 1.00 Gouraud or textured, 0.50 flat.
++ *   rectangle: scanline (no semi) 3.50 / 2.50 / 2.00 / 1.50 / 1.00 for
++ *     widths 1 / 2-3 / 4-5 / 6-7 / >=8; semi 6.00 + 3.75 per 16-pixel
++ *     chunk. pixel 0.50 (PSX-SPX: 0.25 for fully transparent texels; every
++ *     texel is counted as opaque here, which never makes a sprite faster
++ *     than hardware).
++ *   line (each segment): setup 40, +60 Gouraud. pixel 1.00 horizontal,
++ *     2.00 otherwise. scanline: 2.00 below 45 degrees, 2.50 (5.50 semi) at
++ *     45-90 degrees.
++ *   fill GP0(02h): 1.00 per 16 pixels, +5.00 per scanline.
++ *   VRAM copy GP0(80h): 1.25 per pixel + 19.50 per scanline; with mask
++ *     check 1.50 + 22.25 (width < 16) or 1.00 per pixel + 25.50 per 16-pixel
++ *     chunk (width >= 16).
++ *   CPU<->VRAM GP0(A0h)/(C0h): no drawing cost here; the transfer is paced by
++ *     its data words (DMA or CPU writes).
++ *
++ * Semi-transparency and mask checking both read the framebuffer and share
++ * the same timings (PSX-SPX), so mask checking counts as semi-transparent.
++ * Pixel counts are rounded up to pixel pairs for polygons and rectangles.
++ *
++ * Caches (PSX-SPX "GPU Texture Caching"): the 2 KB texture cache has 256
++ * lines of 4 halfwords. 8bpp/15bpp: line = (X AND 1Ch, Y AND 1Fh); 4bpp:
++ * line = (X AND 0Ch, Y AND 3Fh), X in halfwords inside the texture page.
++ * A miss costs 8.25 (15bpp) or 10.00 / 11.00 (4bpp/8bpp, without / with
++ * semi-transparency). The CLUT cache holds colours 00h-0Fh in one line and
++ * 10h-FFh in another; loading costs 1.00 per halfword (16 for a 4bpp CLUT,
++ * 256 for an 8bpp one). The VRAM copy commands and GP0(01h) flush the
++ * texture cache, as does a change of texture page base or between 4bpp and
++ * the other depths. Caches load only for pixels that are drawn (rectangles
++ * load their CLUT even when outside the drawing area).
++ *
++ * Measured terms PSX-SPX leaves without a figure (black box against
++ * DuckStation, tools/gpu_bench.py in the DBZ title repo): a fixed time per
++ * drawing command (GPU_DT_CMD_*, below) and the linked-list DMA cost per
++ * node (dma_gpu_ll.h). The same bench found no extra time outside vblank
++ * (identical results with the transfer started in vblank and ~100,000
++ * clocks into the active display), so none is modelled.
++ *
++ * Not modelled: memory refresh, the texture-window and flip effects on the
++ * cache beyond the window masks, and transparent texels.
++ */
++#include <stdint.h>
++#include <string.h>
++
++#define GPU_DT_Q(clks_x4) ((uint32_t)(clks_x4)) /* quarter clocks */
++#define GPU_DT_TAG_NONE 0xFFFFFFFFu
++
++typedef struct {
++    /* GP0(E1h) state used by rectangles (polygons carry their own page). */
++    uint32_t texpage;     /* bits 0-3 X base / 64, bit 4 Y base / 256, 7-8 depth */
++    uint32_t tex_window;  /* GP0(E2h) bits 0-19 */
++    int32_t area_l, area_t, area_r, area_b; /* GP0(E3h)/(E4h), inclusive */
++    int32_t off_x, off_y;                   /* GP0(E5h) */
++    int mask_check;                         /* GP0(E6h) bit 1 */
++} GpuDtEnv;
++
++typedef struct {
++    uint32_t tag[256];  /* texture cache lines */
++    uint32_t page_key;  /* texture page base + 4bpp flag the lines belong to */
++    uint32_t clut_low;  /* CLUT id in the colour 00h-0Fh line */
++    uint32_t clut_high; /* CLUT id in the colour 10h-FFh line */
++} GpuDtCache;
++
++typedef struct {
++    uint32_t setup_q; /* may overlap the previous command's drawing */
++    uint32_t draw_q;
++} GpuDtCost;
++
++static inline void gpu_dt_flush_texture(GpuDtCache *c) {
++    memset(c->tag, 0xFF, sizeof c->tag);
++}
++static inline void gpu_dt_reset(GpuDtCache *c) {
++    gpu_dt_flush_texture(c);
++    c->page_key = GPU_DT_TAG_NONE;
++    c->clut_low = c->clut_high = GPU_DT_TAG_NONE;
++}
++
++static inline int32_t gpu_dt_sx11(uint32_t v) {
++    v &= 0x7FFu;
++    return (v & 0x400u) ? (int32_t)v - 0x800 : (int32_t)v;
++}
++
++/* ---- textures ---------------------------------------------------------- */
++
++typedef struct {
++    GpuDtCache *c;
++    uint32_t page_x_hw, page_y, depth; /* depth 0 = 4bpp, 1 = 8bpp, 2 = 15bpp */
++    uint32_t win_and_u, win_or_u, win_and_v, win_or_v;
++    uint32_t miss_q;
++    uint32_t misses;
++} GpuDtTex;
++
++static inline void gpu_dt_tex_begin(GpuDtTex *t, GpuDtCache *c, uint32_t texpage,
++                                    uint32_t tex_window, int semi) {
++    t->c = c;
++    t->page_x_hw = (texpage & 0xFu) * 64u;
++    t->page_y = ((texpage >> 4) & 1u) * 256u;
++    t->depth = (texpage >> 7) & 3u;
++    if (t->depth == 3u) t->depth = 2u; /* reserved mode reads as 15bpp */
++    const uint32_t mx = tex_window & 0x1Fu, my = (tex_window >> 5) & 0x1Fu;
++    const uint32_t ox = (tex_window >> 10) & 0x1Fu, oy = (tex_window >> 15) & 0x1Fu;
++    t->win_and_u = ~(mx * 8u) & 0xFFu;
++    t->win_or_u = (ox & mx) * 8u;
++    t->win_and_v = ~(my * 8u) & 0xFFu;
++    t->win_or_v = (oy & my) * 8u;
++    t->miss_q = t->depth == 2u ? GPU_DT_Q(33) : (semi ? GPU_DT_Q(44) : GPU_DT_Q(40));
++    t->misses = 0;
++    const uint32_t key = (texpage & 0x1Fu) | ((t->depth == 0u) ? 0x100u : 0u);
++    if (c->page_key != key) {
++        gpu_dt_flush_texture(c);
++        c->page_key = key;
++    }
++}
++
++static inline void gpu_dt_tex_fetch(GpuDtTex *t, uint32_t u, uint32_t v) {
++    u = ((u & 0xFFu) & t->win_and_u) | t->win_or_u;
++    v = ((v & 0xFFu) & t->win_and_v) | t->win_or_v;
++    const uint32_t hx = t->depth == 0u ? u >> 2 : (t->depth == 1u ? u >> 1 : u);
++    const uint32_t line = t->depth == 0u ? ((hx & 0x0Cu) >> 2) | ((v & 0x3Fu) << 2)
++                                         : ((hx & 0x1Cu) >> 2) | ((v & 0x1Fu) << 3);
++    const uint32_t ax = (t->page_x_hw + hx) & 0x3FFu, ay = (t->page_y + v) & 0x1FFu;
++    const uint32_t tag = (ax >> 2) | (ay << 8);
++    if (t->c->tag[line] != tag) {
++        t->c->tag[line] = tag;
++        t->misses++;
++    }
++}
++
++/* CLUT load for a 4bpp/8bpp primitive; returns quarter clocks. */
++static inline uint32_t gpu_dt_clut(GpuDtCache *c, uint32_t depth, uint32_t clut) {
++    if (depth >= 2u) return 0;
++    uint32_t q = 0;
++    clut &= 0x7FFFu;
++    if (c->clut_low != clut) { c->clut_low = clut; q += GPU_DT_Q(16 * 4); }
++    if (depth == 1u && c->clut_high != clut) { c->clut_high = clut; q += GPU_DT_Q(240 * 4); }
++    return q;
++}
++
++/* ---- scanline tables --------------------------------------------------- */
++
++static inline uint32_t gpu_dt_pairs(uint32_t w) { return (w + 1u) & ~1u; }
++static inline uint32_t gpu_dt_chunks16(uint32_t w) { return (w + 15u) / 16u; }
++
++static inline uint32_t gpu_dt_poly_row_q(uint32_t w, int shaded_or_tex, int semi) {
++    if (semi)
++        return shaded_or_tex ? GPU_DT_Q(8) : GPU_DT_Q(21) + GPU_DT_Q(15) * gpu_dt_chunks16(w);
++    uint32_t q = GPU_DT_Q(4);
++    if (!shaded_or_tex && w) {
++        static const uint8_t narrow[8] = { 0, 8, 6, 5, 3, 3, 2, 2 };
++        if (w < 8u) q += narrow[w];
++    }
++    return q;
++}
++
++static inline uint32_t gpu_dt_rect_row_q(uint32_t w, int semi) {
++    if (semi) return GPU_DT_Q(24) + GPU_DT_Q(15) * gpu_dt_chunks16(w);
++    static const uint8_t by_w[8] = { 4, 14, 10, 10, 8, 8, 6, 6 };
++    return w < 8u ? by_w[w] : GPU_DT_Q(4);
++}
++
++/* ---- primitives -------------------------------------------------------- */
++
++typedef struct {
++    int32_t x, y;
++    uint32_t u, v;
++} GpuDtVtx;
++
++/* One triangle. tex is NULL when untextured. Returns the drawing part. */
++static inline uint32_t gpu_dt_triangle(const GpuDtVtx p[3], const GpuDtEnv *env,
++                                       int shaded_or_tex, int semi, GpuDtTex *tex,
++                                       uint32_t *drawn_pixels) {
++    int32_t ymin = p[0].y, ymax = p[0].y, xmin = p[0].x, xmax = p[0].x;
++    for (int i = 1; i < 3; ++i) {
++        if (p[i].y < ymin) ymin = p[i].y;
++        if (p[i].y > ymax) ymax = p[i].y;
++        if (p[i].x < xmin) xmin = p[i].x;
++        if (p[i].x > xmax) xmax = p[i].x;
++    }
++    /* The GPU skips polygons wider than 1023 or taller than 511 pixels. */
++    if (xmax - xmin > 1023 || ymax - ymin > 511) return 0;
++    const double det = (double)(p[1].x - p[0].x) * (p[2].y - p[0].y) -
++                       (double)(p[2].x - p[0].x) * (p[1].y - p[0].y);
++    if (det == 0.0) return 0;
++    double dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
++    if (tex) {
++        const double du1 = (double)p[1].u - p[0].u, du2 = (double)p[2].u - p[0].u;
++        const double dv1 = (double)p[1].v - p[0].v, dv2 = (double)p[2].v - p[0].v;
++        const double dy1 = p[1].y - p[0].y, dy2 = p[2].y - p[0].y;
++        const double dx1 = p[1].x - p[0].x, dx2 = p[2].x - p[0].x;
++        dudx = (du1 * dy2 - du2 * dy1) / det;
++        dudy = (du2 * dx1 - du1 * dx2) / det;
++        dvdx = (dv1 * dy2 - dv2 * dy1) / det;
++        dvdy = (dv2 * dx1 - dv1 * dx2) / det;
++    }
++    uint32_t q = 0, pixels = 0;
++    for (int32_t y = ymin; y < ymax; ++y) {
++        if (y < env->area_t || y > env->area_b) { q += GPU_DT_Q(4); continue; }
++        const double yc = y + 0.5;
++        double xl = 1e9, xr = -1e9;
++        for (int e = 0; e < 3; ++e) {
++            const GpuDtVtx *a = &p[e], *b = &p[(e + 1) % 3];
++            if (a->y == b->y) continue;
++            const double lo = a->y < b->y ? a->y : b->y, hi = a->y < b->y ? b->y : a->y;
++            if (yc < lo || yc >= hi) continue;
++            const double x = a->x + (yc - a->y) * (double)(b->x - a->x) / (b->y - a->y);
++            if (x < xl) xl = x;
++            if (x > xr) xr = x;
++        }
++        int32_t x0 = 0, x1 = 0; /* drawn pixels [x0, x1) */
++        if (xr > xl) {
++            /* Pixel x is drawn when its centre lies in [xl, xr). */
++            const double fx0 = xl - 0.5, fx1 = xr - 0.5;
++            x0 = (int32_t)fx0; if ((double)x0 < fx0) ++x0;
++            x1 = (int32_t)fx1; if ((double)x1 < fx1) ++x1;
++            if (x0 < env->area_l) x0 = env->area_l;
++            if (x1 > env->area_r + 1) x1 = env->area_r + 1;
++            if (x1 < x0) x1 = x0;
++        }
++        const uint32_t w = (uint32_t)(x1 - x0);
++        q += gpu_dt_poly_row_q(w, shaded_or_tex, semi);
++        q += gpu_dt_pairs(w) * (shaded_or_tex ? GPU_DT_Q(4) : GPU_DT_Q(2));
++        pixels += w;
++        if (tex && w) {
++            double u = p[0].u + (x0 - p[0].x) * dudx + (y - p[0].y) * dudy;
++            double v = p[0].v + (x0 - p[0].x) * dvdx + (y - p[0].y) * dvdy;
++            for (int32_t x = x0; x < x1; ++x, u += dudx, v += dvdx)
++                gpu_dt_tex_fetch(tex, (uint32_t)(int32_t)u, (uint32_t)(int32_t)v);
++        }
++    }
++    if (drawn_pixels) *drawn_pixels += pixels;
++    return q;
++}
++
++/* Polygon GP0(20h-3Fh), words as received (w[0] = command). */
++static inline GpuDtCost gpu_dt_polygon(GpuDtCache *c, const GpuDtEnv *env,
++                                       const uint32_t *w) {
++    const uint8_t op = (uint8_t)(w[0] >> 24);
++    const int gouraud = (op & 0x10) != 0, quad = (op & 0x08) != 0;
++    const int textured = (op & 0x04) != 0, semi = (op & 0x02) != 0 || env->mask_check;
++    const int nv = quad ? 4 : 3;
++    GpuDtVtx v[4];
++    uint32_t clut = 0, texpage = env->texpage;
++    int k = 1;
++    for (int i = 0; i < nv; ++i) {
++        if (gouraud && i > 0) ++k; /* colour word */
++        v[i].x = gpu_dt_sx11(w[k]) + env->off_x;
++        v[i].y = gpu_dt_sx11(w[k] >> 16) + env->off_y;
++        ++k;
++        v[i].u = v[i].v = 0;
++        if (textured) {
++            v[i].u = w[k] & 0xFFu;
++            v[i].v = (w[k] >> 8) & 0xFFu;
++            if (i == 0) clut = w[k] >> 16;
++            if (i == 1) texpage = w[k] >> 16;
++            ++k;
++        }
++    }
++    GpuDtCost cost = { 0, 0 };
++    const uint32_t setup = GPU_DT_Q(40) + (textured ? GPU_DT_Q(360) : 0) +
++                           (gouraud ? GPU_DT_Q(600) : 0);
++    GpuDtTex tex;
++    if (textured) gpu_dt_tex_begin(&tex, c, texpage, env->tex_window, semi);
++    uint32_t drawn = 0;
++    cost.setup_q = setup;
++    cost.draw_q = gpu_dt_triangle(v, env, gouraud || textured, semi,
++                                  textured ? &tex : NULL, &drawn);
++    if (quad) {
++        cost.draw_q += setup; /* the second triangle's setup follows the first */
++        cost.draw_q += gpu_dt_triangle(v + 1, env, gouraud || textured, semi,
++                                       textured ? &tex : NULL, &drawn);
++    }
++    if (textured) {
++        if (drawn) cost.draw_q += gpu_dt_clut(c, tex.depth, clut);
++        cost.draw_q += tex.misses * tex.miss_q;
++    }
++    return cost;
++}
++
++/* Rectangle GP0(60h-7Fh). */
++static inline GpuDtCost gpu_dt_rect(GpuDtCache *c, const GpuDtEnv *env, const uint32_t *w) {
++    const uint8_t op = (uint8_t)(w[0] >> 24);
++    const int textured = (op & 0x04) != 0, semi = (op & 0x02) != 0 || env->mask_check;
++    int k = 1;
++    const int32_t x = gpu_dt_sx11(w[k]) + env->off_x, y = gpu_dt_sx11(w[k] >> 16) + env->off_y;
++    ++k;
++    uint32_t u0 = 0, v0 = 0, clut = 0;
++    if (textured) { u0 = w[k] & 0xFFu; v0 = (w[k] >> 8) & 0xFFu; clut = w[k] >> 16; ++k; }
++    int32_t rw, rh;
++    switch ((op >> 3) & 3) {
++    case 0: rw = (int32_t)(w[k] & 0x3FFu); rh = (int32_t)((w[k] >> 16) & 0x1FFu); break;
++    case 1: rw = rh = 1; break;
++    case 2: rw = rh = 8; break;
++    default: rw = rh = 16; break;
++    }
++    GpuDtCost cost = { 0, 0 };
++    GpuDtTex tex;
++    if (textured) {
++        gpu_dt_tex_begin(&tex, c, env->texpage, env->tex_window, semi);
++        cost.draw_q += gpu_dt_clut(c, tex.depth, clut);
++    }
++    int32_t x0 = x, x1 = x + rw;
++    if (x0 < env->area_l) x0 = env->area_l;
++    if (x1 > env->area_r + 1) x1 = env->area_r + 1;
++    const uint32_t dw = x1 > x0 ? (uint32_t)(x1 - x0) : 0u;
++    for (int32_t r = 0; r < rh; ++r) {
++        const int32_t yy = y + r;
++        if (yy < env->area_t || yy > env->area_b) { cost.draw_q += GPU_DT_Q(4); continue; }
++        cost.draw_q += gpu_dt_rect_row_q(dw, semi) + gpu_dt_pairs(dw) * GPU_DT_Q(2);
++        if (textured)
++            for (int32_t xx = x0; xx < x1; ++xx)
++                gpu_dt_tex_fetch(&tex, u0 + (uint32_t)(xx - x), v0 + (uint32_t)r);
++    }
++    if (textured) cost.draw_q += tex.misses * tex.miss_q;
++    return cost;
++}
++
++/* One line segment (also each polyline segment), coordinates with offset. */
++static inline GpuDtCost gpu_dt_line(const GpuDtEnv *env, int32_t x0, int32_t y0,
++                                    int32_t x1, int32_t y1, int gouraud, int semi) {
++    GpuDtCost cost = { gouraud ? GPU_DT_Q(400) : GPU_DT_Q(160), 0 };
++    semi = semi || env->mask_check;
++    const int32_t dx = x1 > x0 ? x1 - x0 : x0 - x1, dy = y1 > y0 ? y1 - y0 : y0 - y1;
++    if (dx > 1023 || dy > 511) return cost; /* not drawn */
++    const uint32_t pixels = (uint32_t)(dx > dy ? dx : dy) + 1u;
++    cost.draw_q = pixels * (dy == 0 ? GPU_DT_Q(4) : GPU_DT_Q(8));
++    const uint32_t row_q = dy < dx ? GPU_DT_Q(8) : (semi ? GPU_DT_Q(22) : GPU_DT_Q(10));
++    const int32_t ylo = y0 < y1 ? y0 : y1;
++    for (int32_t y = ylo; y <= ylo + dy; ++y)
++        if (y >= env->area_t && y <= env->area_b) cost.draw_q += row_q;
++    return cost;
++}
++
++/* Fixed time per drawing command, in quarter clocks, on top of the PSX-SPX
++ * costs. PSX-SPX gives no figure for it. Measured as a black box against
++ * DuckStation with tools/gpu_bench.py (sweep set, 256 commands each) as the
++ * time per command left after this model's PSX-SPX costs, with polygon and
++ * line setup overlapping as above: zero-area triangle 50.1 clocks (no rows
++ * drawn, so the setup hides under this term), 1x1 rectangle 55.1 - 4 = 51,
++ * 1x1 VRAM copy 72.1 - 21 = 51, one-pixel line 66.1 - 4 = 62, 16x1 fill
++ * 16.1 - 6 = 10. Charged once per command (a quad, a polyline: once), not
++ * overlapped with the previous command. */
++#define GPU_DT_CMD_POLYGON_Q GPU_DT_Q(200)
++#define GPU_DT_CMD_RECT_Q    GPU_DT_Q(204)
++#define GPU_DT_CMD_COPY_Q    GPU_DT_Q(204)
++#define GPU_DT_CMD_LINE_Q    GPU_DT_Q(248)
++#define GPU_DT_CMD_FILL_Q    GPU_DT_Q(40)
++
++static inline GpuDtCost gpu_dt_command_psxspx(GpuDtCache *c, const GpuDtEnv *env,
++                                              const uint32_t *w);
++
++/* Any GP0 command collected by the GPU (polylines: use gpu_dt_line per
++ * segment). Updates the caches. */
++static inline GpuDtCost gpu_dt_command(GpuDtCache *c, const GpuDtEnv *env,
++                                       const uint32_t *w) {
++    GpuDtCost cost = gpu_dt_command_psxspx(c, env, w);
++    const uint8_t op = (uint8_t)(w[0] >> 24);
++    if (op == 0x02) cost.draw_q += GPU_DT_CMD_FILL_Q;
++    else if (op >= 0x20 && op <= 0x3F) cost.draw_q += GPU_DT_CMD_POLYGON_Q;
++    else if (op >= 0x40 && op <= 0x5F) cost.draw_q += GPU_DT_CMD_LINE_Q;
++    else if (op >= 0x60 && op <= 0x7F) cost.draw_q += GPU_DT_CMD_RECT_Q;
++    else if (op >= 0x80 && op <= 0x9F) cost.draw_q += GPU_DT_CMD_COPY_Q;
++    return cost;
++}
++
++/* The PSX-SPX part of gpu_dt_command. */
++static inline GpuDtCost gpu_dt_command_psxspx(GpuDtCache *c, const GpuDtEnv *env,
++                                              const uint32_t *w) {
++    GpuDtCost cost = { 0, 0 };
++    const uint8_t op = (uint8_t)(w[0] >> 24);
++    if (op == 0x01) { gpu_dt_reset(c); return cost; }
++    if (op == 0x02) {
++        const uint32_t fw = ((w[2] & 0x3FFu) + 15u) & ~15u, fh = (w[2] >> 16) & 0x1FFu;
++        cost.draw_q = fw / 16u * fh * GPU_DT_Q(4) + (fw ? fh * GPU_DT_Q(20) : 0u);
++        return cost;
++    }
++    if (op >= 0x20 && op <= 0x3F) return gpu_dt_polygon(c, env, w);
++    if (op >= 0x40 && op <= 0x5F) {
++        const int gouraud = (op & 0x10) != 0, semi = (op & 0x02) != 0;
++        const uint32_t v1 = gouraud ? w[3] : w[2];
++        return gpu_dt_line(env, gpu_dt_sx11(w[1]) + env->off_x,
++                           gpu_dt_sx11(w[1] >> 16) + env->off_y,
++                           gpu_dt_sx11(v1) + env->off_x, gpu_dt_sx11(v1 >> 16) + env->off_y,
++                           gouraud, semi);
++    }
++    if (op >= 0x60 && op <= 0x7F) return gpu_dt_rect(c, env, w);
++    if (op >= 0x80 && op <= 0x9F) {
++        gpu_dt_flush_texture(c);
++        const uint32_t cw = ((w[3] - 1u) & 0x3FFu) + 1u, ch = (((w[3] >> 16) - 1u) & 0x1FFu) + 1u;
++        if (!env->mask_check)
++            cost.draw_q = ch * (cw * GPU_DT_Q(5) + GPU_DT_Q(78));
++        else if (cw < 16u)
++            cost.draw_q = ch * (cw * GPU_DT_Q(6) + GPU_DT_Q(89));
++        else
++            cost.draw_q = ch * (cw * GPU_DT_Q(4) + gpu_dt_chunks16(cw) * GPU_DT_Q(102));
++        return cost;
++    }
++    if (op >= 0xA0 && op <= 0xDF) gpu_dt_flush_texture(c);
++    return cost;
++}
++
++#endif
+diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
+index 45ed18ad..fdaad901 100644
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -6075,6 +6075,18 @@ static void handle_pgxp(int id, const char *json)
+              (unsigned long long)dr[4]);
+ }
+ 
++/* gpu_draw_time — the GPU drawing-time model's state: guest cycle now, cycle
++ * the GPU becomes idle, cycle the newest command started (gpu_draw_time.h). */
++static void handle_gpu_draw_time(int id, const char *json)
++{
++    (void)json;
++    extern uint64_t psx_cycle_count;
++    send_fmt("{\"id\":%d,\"ok\":true,\"cycle\":%llu,\"busy_until\":%llu,"
++             "\"last_start\":%llu}", id, (unsigned long long)psx_cycle_count,
++             (unsigned long long)gpu_draw_busy_until(),
++             (unsigned long long)gpu_draw_last_start());
++}
++
+ static void handle_gpu_state(int id, const char *json)
+ {
+     (void)json;
+@@ -16823,6 +16835,7 @@ static const CmdEntry s_commands[] = {
+     { "write_ram",         handle_write_ram },
+     { "write_bulk",        handle_write_bulk },
+     { "gpu_state",         handle_gpu_state },
++    { "gpu_draw_time", handle_gpu_draw_time },
+     { "geom_correction",   handle_geom_correction },
+     { "pgxp",              handle_pgxp },
+     { "pgxp_tri_ring",     handle_pgxp_tri_ring },
+diff --git a/runtime/src/dma.c b/runtime/src/dma.c
+index 36ac91ff..e9f2cd32 100644
+--- a/runtime/src/dma.c
++++ b/runtime/src/dma.c
+@@ -821,6 +821,17 @@ static void gpu_ll_complete(void *opaque, int hit_limit) {
+     channels[2].madr = hit_limit ? gpu_linked_list.current_addr
+                                  : 0x00FFFFFFu;
+     gpu_ws_end_linked_list();
++    /* The host consumed the list instantly, but on hardware the GPU FIFO
++     * stalls the transfer while the GPU draws: the channel ends (and raises
++     * its IRQ, which drives libgpu's DrawSync callback) only when the GPU
++     * has started the list's last command. The CPU is not halted meanwhile
++     * (linked-list mode), so only the completion moves. */
++    const uint64_t gpu_takes_last = gpu_draw_last_start();
++    if (gpu_takes_last > psx_cycle_count) {
++        const uint64_t wait = gpu_takes_last - psx_cycle_count;
++        schedule_delayed_complete(2, wait > UINT32_MAX ? UINT32_MAX : (uint32_t)wait, 1u);
++        return;
++    }
+     complete_transfer(2);
+ }
+ 
+@@ -858,7 +869,7 @@ static void start_async_gpu_linked_list(void) {
+  * rewrites a packet right after DrawOTag (the retail SCPH1001 intro re-copies
+  * its text packets from a template, clearing the link) cannot reach it before
+  * the walk does. A cyclic list still ends at the walker's node limit. The hold
+- * also ends if an advance moves no list word. */
++ * also ends if an advance makes no progress (no word moved, no phase passed). */
+ /* Always-on hold observability (dma_hold_stats / dma_hold_ring). Every held
+  * kick is recorded with its guest cost, its host wall time and whether it was
+  * made from inside an exception handler: a kick from an IRQ callback runs the
+@@ -1034,7 +1045,7 @@ static int submit_native_gpu_linked_list(void) {
+         if (native_list_host_node(address, s_native_words + word_count, count)) {
+             host_nodes++;
+             host_words += count + 1u;
+-        } else cycles += count + 1u;
++        } else cycles += dma_gpu_ll_node_cycles(count);
+         word_count += count;
+         if (!count) rank = rank == UINT32_MAX ? 0u : rank + 1u;
+         if ((header & 0x00FFFFFFu) == 0x00FFFFFFu) {
+@@ -1098,6 +1109,7 @@ static void hold_cpu_for_gpu_linked_list(void) {
+     while (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+            channel_enabled(2) && gpu_linked_list.nodes_processed < 0x80000u) {
+         const uint32_t moved = gpu_linked_list.total_words;
++        const uint8_t phase = gpu_linked_list.phase;
+         if((s_host_draw[0].bytes || s_host_draw[1].bytes) &&
+            dma_host_draw_drain(&gpu_linked_list,s_host_draw,&gpu_ll_ops,NULL)) {
+             ++s_host_draw_nodes;s_host_draw_words+=gpu_linked_list.total_words-moved;
+@@ -1106,7 +1118,10 @@ static void hold_cpu_for_gpu_linked_list(void) {
+         psx_advance_cycles(dma_gpu_ll_cycles_to_event(&gpu_linked_list));
+         psx_devices_service_to_now_cause(PSX_HR_REQUEST_GPU_HOLD);
+         steps++;
+-        if (gpu_linked_list.active && gpu_linked_list.total_words == moved) break;
++        /* No progress: no word moved and no phase passed (the node setup
++         * event moves no word). */
++        if (gpu_linked_list.active && gpu_linked_list.total_words == moved &&
++            gpu_linked_list.phase == phase) break;
+     }
+     PSX_HR_GPU_HOLD_END();
+     record_gpu_hold(cyc0, host0, words0, steps);
+diff --git a/runtime/src/dma_gpu_ll.c b/runtime/src/dma_gpu_ll.c
+index 515ede6e..2e064bed 100644
+--- a/runtime/src/dma_gpu_ll.c
++++ b/runtime/src/dma_gpu_ll.c
+@@ -2,12 +2,6 @@
+ 
+ #include <string.h>
+ 
+-/* Charge one guest clock for each 32-bit word read: one header per node and
+- * one clock per payload word. There is no separate setup charge. Header and
+- * payload reads remain separate events so guest writes can affect an active
+- * transfer before DMA reaches the changed word. */
+-#define DMA_GPU_LL_HEADER_CYCLES 1u
+-#define DMA_GPU_LL_SETUP_CYCLES  0u
+ 
+ static uint32_t resolve_address(const DMAGPULinkedListOps *ops, void *opaque,
+                                 uint32_t address) {
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index bb2dc73d..144a1b10 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -4341,6 +4341,8 @@ void gpu_set_power_on_video_mode(int pal) {
+ 
+ /* ---- GPUSTAT read (0x1F801814) ---- */
+ 
++extern uint64_t psx_cycle_count;
++
+ uint32_t gpu_read_gpustat(void) {
+     /* Advance vblank when polled enough times from within a single function.
+      * This handles BIOS VSYNC wait loops that poll LCF in tight loops.
+@@ -4416,8 +4418,10 @@ uint32_t gpu_read_gpustat(void) {
+         case 3: stat |= (1u << 25); break; /* mirrors ready-to-send */
+     }
+ 
+-    /* Bit 26: ready to receive cmd word — 1 when not busy */
+-    stat |= (1u << 26);
++    /* Bit 26: ready to receive cmd word — 0 while the GPU is still drawing
++     * (see "GPU drawing time" above gp0_execute_command). */
++    if (psx_cycle_count >= gpu_draw_busy_until())
++        stat |= (1u << 26);
+ 
+     /* Bit 27: ready to send VRAM to CPU — 1 when VRAM read is active */
+     if (vram_read_active)
+@@ -7821,9 +7825,86 @@ uint64_t gpu_ws_census_seq(void) { return ws_census_seq; }
+ /* Execute a fully-collected GP0 command */
+ static void gp0_dispatch_command(uint8_t opcode);
+ 
++/* ---- GPU drawing time -------------------------------------------------
++ *
++ * The host renders every command instantly, but the guest must see the
++ * real GPU's drawing time. GPUSTAT bit 26 ("ready to receive cmd word")
++ * reads 0 until the GPU has finished, and a linked-list DMA (whose request
++ * follows the GPU's FIFO state, PSX-SPX "GPU Status Register" bit 28) ends
++ * only once the GPU has taken the list's last command. Games that pace their
++ * main loop on DrawSync (DMA completion / ready bit) instead of VSync
++ * otherwise run their logic faster than on hardware.
++ *
++ * Costs: include/gpu_draw_time.h (PSX-SPX "GPU Rendering Timings"). A
++ * command starts once the GPU is idle; a polygon's setup may overlap the
++ * previous command's drawing. The CPU is never halted. */
++#include "gpu_draw_time.h"
++extern uint64_t psx_cycle_count;
++extern int g_psx_render_pass_active;
++extern int g_psx_guest_time_frozen;
++static uint64_t s_gpu_busy_until;  /* guest cycle the GPU becomes idle      */
++static uint64_t s_gpu_last_start;  /* guest cycle the newest command was taken */
++static uint64_t s_gpu_draw_start;  /* guest cycle the newest command starts drawing */
++static GpuDtCache s_gdt;
++static int s_gdt_ready;
++
++static GpuDtCache *gpu_dt_cache(void) {
++    if (!s_gdt_ready) { gpu_dt_reset(&s_gdt); s_gdt_ready = 1; }
++    return &s_gdt;
++}
++
++static GpuDtEnv gpu_dt_env(void) {
++    GpuDtEnv e;
++    e.texpage = (texpage_x & 0xFu) | ((texpage_y & 1u) << 4) |
++                ((semi_transparency & 3u) << 5) | ((texpage_colors & 3u) << 7);
++    e.tex_window = texture_window_value;
++    e.area_l = (int32_t)draw_area_left;  e.area_t = (int32_t)draw_area_top;
++    e.area_r = (int32_t)draw_area_right; e.area_b = (int32_t)draw_area_bottom;
++    e.off_x = draw_offset_x; e.off_y = draw_offset_y;
++    e.mask_check = check_mask_bit != 0;
++    return e;
++}
++
++static void gpu_charge_draw(GpuDtCost cost) {
++    /* Frozen guest time (render passes) never advances to repay the debt. */
++    if ((!cost.setup_q && !cost.draw_q) || g_psx_render_pass_active ||
++        g_psx_guest_time_frozen)
++        return;
++    /* The GPU takes one command at a time. A polygon's setup may run while
++     * the previous command draws, but not before that command has started
++     * drawing (its own setup done): setups of back-to-back polygons
++     * accumulate. Other commands start once the previous one has finished. */
++    const uint64_t now = psx_cycle_count;
++    const uint64_t idle = s_gpu_busy_until > now ? s_gpu_busy_until : now;
++    uint64_t taken = idle;
++    if (cost.setup_q)
++        taken = s_gpu_draw_start > now ? s_gpu_draw_start : now;
++    const uint64_t setup_done = taken + (cost.setup_q + 2u) / 4u;
++    const uint64_t draw_start = setup_done > idle ? setup_done : idle;
++    s_gpu_last_start = taken;
++    s_gpu_draw_start = draw_start;
++    s_gpu_busy_until = draw_start + (cost.draw_q + 2u) / 4u;
++}
++
++static void gpu_charge_command(const uint32_t *w) {
++    const GpuDtEnv env = gpu_dt_env();
++    gpu_charge_draw(gpu_dt_command(gpu_dt_cache(), &env, w));
++}
++
++static void gpu_charge_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
++                            int gouraud, int semi) {
++    /* Polyline segments: coordinates already include the drawing offset. */
++    GpuDtEnv env = gpu_dt_env();
++    gpu_charge_draw(gpu_dt_line(&env, x0, y0, x1, y1, gouraud, semi));
++}
++
++uint64_t gpu_draw_busy_until(void) { return s_gpu_busy_until; }
++uint64_t gpu_draw_last_start(void) { return s_gpu_last_start; }
++
+ static void gp0_execute_command(void) {
+     uint8_t opcode = (gp0_cmd_buf[0] >> 24) & 0xFF;
+     gp0_opcode_count[opcode]++;
++    gpu_charge_command(gp0_cmd_buf);
+     gp0_ring_record(gp0_cmd_buf, gp0_words_needed);
+     extern void ws_bg_phase_note(uint32_t op);
+     ws_bg_phase_note(opcode);   /* native-wide 2D-backdrop stretch: background-phase latch */
+@@ -8173,6 +8254,8 @@ static void gpu_write_gp0_body(uint32_t val) {
+             !psx_gpu_line_oversize(polyline_prev_x, polyline_prev_y, x, y)) {
+             gr_draw_line(polyline_prev_x, polyline_prev_y, x, y, polyline_color);
+         }
++        if (polyline_has_prev)
++            gpu_charge_line(polyline_prev_x, polyline_prev_y, x, y, 0, polyline_semi_trans);
+         polyline_prev_x = x; polyline_prev_y = y;
+         if (polyline_has_prev < 2) polyline_has_prev++;
+         return;
+@@ -8217,6 +8300,7 @@ static void gpu_write_gp0_body(uint32_t val) {
+             if (!psx_gpu_line_oversize(polyline_prev_x, polyline_prev_y, x, y))
+                 gr_draw_shaded_line(polyline_prev_x, polyline_prev_y,
+                                     polyline_prev_c, x, y, polyline_color);
++            gpu_charge_line(polyline_prev_x, polyline_prev_y, x, y, 1, polyline_semi_trans);
+             polyline_prev_x = x; polyline_prev_y = y;
+             polyline_prev_c = polyline_color;
+             polyline_has_prev = 3;
+@@ -8591,6 +8675,12 @@ static int gpu_snap_emit(PstW *w) {
+             rows |= (uint32_t)(s_d24_rows[first + bit] != 0) << bit;
+         WU(rows);
+     }
++    /* GPU drawing time, relative to the current guest cycle. */
++    WU(s_gpu_busy_until > psx_cycle_count ?
++       (uint32_t)(s_gpu_busy_until - psx_cycle_count) : 0u);
++    WU(s_gpu_last_start > psx_cycle_count ?
++       (uint32_t)(s_gpu_last_start - psx_cycle_count) : 0u);
++    WU(gpu_dt_cache()->clut_low);
+ #undef WU
+ #undef WI
+ #undef WH
+@@ -8640,6 +8730,21 @@ static int gpu_snap_parse(PstR *r) {
+         for (unsigned bit = 0; bit < 32u; ++bit)
+             s_d24_rows[first + bit] = (uint8_t)((rows >> bit) & 1u);
+     }
++    /* Optional tail (absent in snapshots older than the drawing-time model:
++     * those restore an idle GPU). */
++    s_gpu_busy_until = s_gpu_last_start = s_gpu_draw_start = psx_cycle_count;
++    gpu_dt_reset(gpu_dt_cache());  /* texture cache lines are not saved */
++    if (r->p < r->end) {
++        uint32_t busy, last, clut;
++        if (!pst_r_u32(r, &busy) || !pst_r_u32(r, &last) || !pst_r_u32(r, &clut))
++            return 0;
++        s_gpu_busy_until = psx_cycle_count + busy;
++        s_gpu_last_start = psx_cycle_count + last;
++        /* Not stored: the newest command's drawing start lies between
++         * these two; the later bound only delays a following setup. */
++        s_gpu_draw_start = s_gpu_busy_until;
++        gpu_dt_cache()->clut_low = clut;
++    }
+ #undef RU
+ #undef RI
+ #undef RH
+@@ -8699,7 +8804,8 @@ void gpu_cosim_dump(char *out, int cap) {
+ }
+ int gpu_snapshot_read(const uint8_t *p, uint32_t len) {
+     PstR r;
+-    if (len != gpu_snapshot_bytes()) return 0;
++    /* Also accept the pre-drawing-time layout (12 bytes shorter). */
++    if (len != gpu_snapshot_bytes() && len != gpu_snapshot_bytes() - 12u) return 0;
+     pst_r_init(&r, p, len);
+     if (!gpu_snap_parse(&r)) return 0;
+     (void)psx_video_timing_set_pal((int)video_mode);
+diff --git a/runtime/tests/test_dma_gpu_linked_list_timing.c b/runtime/tests/test_dma_gpu_linked_list_timing.c
+index 0bc48185..c56ad20d 100644
+--- a/runtime/tests/test_dma_gpu_linked_list_timing.c
++++ b/runtime/tests/test_dma_gpu_linked_list_timing.c
+@@ -50,6 +50,9 @@ static const DMAGPULinkedListOps ops = {
+     } \
+ } while (0)
+ 
++#define H DMA_GPU_LL_HEADER_CYCLES
++#define SETUP DMA_GPU_LL_SETUP_CYCLES
++
+ int main(void) {
+     DMAGPULinkedList state;
+     memset(ram, 0, sizeof(ram));
+@@ -64,7 +67,7 @@ int main(void) {
+ 
+     /* A late service call must consume every elapsed boundary. */
+     dma_gpu_ll_start(&state, 0x40u, 8u);
+-    dma_gpu_ll_advance(&state, 16u, &ops, NULL);
++    dma_gpu_ll_advance(&state, dma_gpu_ll_node_cycles(3u) + 4u, &ops, NULL);
+     CHECK(emitted_count == 3u);
+     CHECK(completed == 1u && hit_limit == 0u && !state.active);
+ 
+@@ -72,7 +75,10 @@ int main(void) {
+     emitted_count = completed = hit_limit = 0u;
+ 
+     dma_gpu_ll_start(&state, 0x40u, 8u);
+-    dma_gpu_ll_advance(&state, 1u, &ops, NULL);
++    dma_gpu_ll_advance(&state, H, &ops, NULL);
++    CHECK(emitted_count == 0u);
++    CHECK(dma_gpu_ll_cycles_to_event(&state) == SETUP);
++    dma_gpu_ll_advance(&state, SETUP, &ops, NULL);
+     CHECK(emitted_count == 0u);
+     CHECK(dma_gpu_ll_cycles_to_event(&state) == 1u);
+     dma_gpu_ll_advance(&state, 1u, &ops, NULL);
+@@ -94,12 +100,14 @@ int main(void) {
+     ram[0x24 / 4] = 0x22222222u;
+ 
+     dma_gpu_ll_start(&state, 0x00u, 8u);
+-    /* Each header and payload word costs one clock. Setup costs nothing. */
+-    CHECK(dma_gpu_ll_cycles_to_event(&state) == 1u);
++    /* Header, node setup and each payload word are separate events. */
++    CHECK(dma_gpu_ll_cycles_to_event(&state) == H);
+     CHECK(emitted_count == 0u);
+ 
+-    /* Setup occurs with the header service. The payload keeps its own event. */
+-    dma_gpu_ll_advance(&state, 1u, &ops, NULL);
++    dma_gpu_ll_advance(&state, H, &ops, NULL);
++    CHECK(emitted_count == 0u);
++    CHECK(dma_gpu_ll_cycles_to_event(&state) == SETUP);
++    dma_gpu_ll_advance(&state, SETUP, &ops, NULL);
+     CHECK(emitted_count == 0u);
+     CHECK(dma_gpu_ll_cycles_to_event(&state) == 1u);
+     dma_gpu_ll_advance(&state, 1u, &ops, NULL);
+@@ -109,15 +117,15 @@ int main(void) {
+      * weaken it: the CPU changes a later packet after DMA has started, and DMA
+      * must read the NEW value when it reaches that packet. */
+     ram[0x24 / 4] = 0xA5A5A5A5u;
+-    CHECK(dma_gpu_ll_cycles_to_event(&state) == 1u);
+-    dma_gpu_ll_advance(&state, 1u, &ops, NULL);
++    CHECK(dma_gpu_ll_cycles_to_event(&state) == H);
++    dma_gpu_ll_advance(&state, H + SETUP, &ops, NULL);
+     CHECK(emitted_count == 1u);
+     CHECK(completed == 0u);
+     dma_gpu_ll_advance(&state, 1u, &ops, NULL);
+     CHECK(emitted_count == 2u && emitted[1] == 0xA5A5A5A5u);
+     CHECK(completed == 1u && hit_limit == 0u && !state.active);
+ 
+-    /* An empty ordering table costs one header clock per node. */
++    /* An empty ordering table costs one header per node. */
+     {
+         const uint32_t NODES = 12u;
+         memset(ram, 0, sizeof(ram));
+@@ -137,7 +145,7 @@ int main(void) {
+         CHECK(completed == 1u && hit_limit == 0u);
+         CHECK(state.nodes_processed == NODES);
+         CHECK(state.total_words == NODES);         /* header words only */
+-        CHECK(spent == NODES);                     /* nodes + 0 payload words */
++        CHECK(spent == NODES * H);                 /* headers, no node setup */
+     }
+ 
+     /* A cycle stays busy across bounded service calls. Only a guest end
+@@ -146,22 +154,22 @@ int main(void) {
+     completed = hit_limit = 0u;
+     ram[0x00 / 4] = 0x00000000u;
+     dma_gpu_ll_start(&state, 0x00u, 1u);
+-    dma_gpu_ll_advance(&state, 1u, &ops, NULL);
+-    dma_gpu_ll_advance(&state, 1u, &ops, NULL);
++    dma_gpu_ll_advance(&state, H, &ops, NULL);
++    dma_gpu_ll_advance(&state, H, &ops, NULL);
+     CHECK(completed == 0u && hit_limit == 0u && state.active);
+     CHECK(state.nodes_processed == 2u);
+-    CHECK(dma_gpu_ll_cycles_to_event(&state) == 1u);
++    CHECK(dma_gpu_ll_cycles_to_event(&state) == H);
+     ram[0] = 0x00FFFFFFu;
+-    dma_gpu_ll_advance(&state, 1u, &ops, NULL);
++    dma_gpu_ll_advance(&state, H, &ops, NULL);
+     CHECK(completed == 1u && hit_limit == 0u && !state.active);
+ 
+     completed = hit_limit = 0u;
+     ram[0] = 0u;
+     dma_gpu_ll_start(&state, 0u, 1u);
+-    dma_gpu_ll_advance(&state, 16u, &ops, NULL);
++    dma_gpu_ll_advance(&state, 16u * H, &ops, NULL);
+     CHECK(completed == 0u && state.active && state.nodes_processed == 16u);
+     dma_gpu_ll_cancel(&state);
+-    dma_gpu_ll_advance(&state, 16u, &ops, NULL);
++    dma_gpu_ll_advance(&state, 16u * H, &ops, NULL);
+     CHECK(completed == 0u && !state.active);
+ 
+     puts("dma_gpu_linked_list_timing_test: PASS");
+diff --git a/runtime/tests/test_dma_gpu_native_submission.c b/runtime/tests/test_dma_gpu_native_submission.c
+index f0b88ea5..8cf176cb 100644
+--- a/runtime/tests/test_dma_gpu_native_submission.c
++++ b/runtime/tests/test_dma_gpu_native_submission.c
+@@ -7,6 +7,7 @@
+ #undef main
+ 
+ #include <setjmp.h>
++#include "dma_gpu_ll.h"
+ #include <stdlib.h>
+ 
+ static int fail_allocation, expect_allocation_halt;
+@@ -40,6 +41,10 @@ void gpu_submit_gp0_node(uint32_t a, uint32_t n, const uint32_t *words) {
+     for (uint32_t i = 0; i < n; ++i) gpu_write_gp0(words[i]);
+ }
+ 
++/* The fixture list: A (2 words) -> B (1 word) -> C (empty, end). */
++#define LIST_CYCLES (dma_gpu_ll_node_cycles(2u) + dma_gpu_ll_node_cycles(1u) + \
++                     dma_gpu_ll_node_cycles(0u))
++
+ int main(void) {
+     CHECK(reference_hold_checks() == 0, "existing held/mixed-host contracts failed");
+     /* The only helper reads in the existing suite come from its deliberately
+@@ -54,7 +59,7 @@ int main(void) {
+     CHECK(native_nodes - nodes0 == 3, "native operation did not submit exactly three nodes");
+     CHECK(st.lists && st.nodes && st.words == st.direct_words,
+           "native direct-word accounting incomplete");
+-    CHECK(psx_cycle_count == 1006u, "native operation charged the wrong transfer budget");
++    CHECK(psx_cycle_count == 1000u + LIST_CYCLES, "native operation charged the wrong transfer budget");
+     CHECK((dma_read(0x1F8010A8u) & (1u << 24)) == 0 &&
+           dma_read(0x1F8010A0u) == END, "native completion registers wrong");
+     const DMAGpuHoldEntry *ring;
+@@ -79,7 +84,7 @@ int main(void) {
+         last = &ring[(hold.count - 1u) & (DMA_GPU_HOLD_RING_CAP - 1u)];
+         CHECK(st.lists == lists0 + 1u && last->steps == 1u,
+               "diagnostic mode %d changed the selected native submission model", mode);
+-        CHECK(psx_cycle_count == 1006u && s_gp0_n == 3u &&
++        CHECK(psx_cycle_count == 1000u + LIST_CYCLES && s_gp0_n == 3u &&
+               s_gp0[0] == 0xE1000001u && s_gp0[2] == 0x01000003u,
+               "diagnostic mode %d changed native output/time", mode);
+     }
+@@ -95,7 +100,7 @@ int main(void) {
+     dma_write(0x1F8010A8u, 0x01000401u);
+     CHECK(!dma_gpu_linked_list_active() && s_gp0_n == 0,
+           "cyclic list failed to terminate at its node bound");
+-    CHECK(psx_cycle_count == 1000u + 0x40000u, "cyclic-list budget wrong");
++    CHECK(psx_cycle_count == 1000u + 0x40000ull * DMA_GPU_LL_HEADER_CYCLES, "cyclic-list budget wrong");
+     CHECK(helper_reads == 0, "cyclic native list used helper reads");
+ 
+     /* A payload crosses the retail RAM mirror boundary. */
+diff --git a/runtime/tests/test_gpu_draw_time.c b/runtime/tests/test_gpu_draw_time.c
+new file mode 100644
+index 00000000..acf2cf76
+--- /dev/null
++++ b/runtime/tests/test_gpu_draw_time.c
+@@ -0,0 +1,125 @@
++/* GPU drawing-time model (include/gpu_draw_time.h): expected values are
++ * worked out by hand from PSX-SPX "GPU Rendering Timings", in quarter CPU
++ * clocks, plus the measured per-command terms (CMD_*). */
++#include <stdio.h>
++#include <stdlib.h>
++#include "gpu_draw_time.h"
++#include "dma_gpu_ll.h"
++
++#define CMD_POLY 200u
++#define CMD_RECT 204u
++#define CMD_COPY 204u
++#define CMD_LINE 248u
++#define CMD_FILL 40u
++
++static int failures;
++
++static void expect(const char *what, uint32_t got, uint32_t want) {
++    if (got != want) {
++        printf("FAIL %s: got %u, want %u\n", what, got, want);
++        ++failures;
++    }
++}
++
++static GpuDtEnv full_area(void) {
++    GpuDtEnv e = { 0 };
++    e.texpage = 2u << 7; /* 15bpp, page 0 */
++    e.area_l = 0; e.area_t = 0; e.area_r = 1023; e.area_b = 511;
++    return e;
++}
++
++static uint32_t xy(int x, int y) { return ((uint32_t)y << 16) | ((uint32_t)x & 0xFFFFu); }
++
++int main(void) {
++    GpuDtCache c;
++    gpu_dt_reset(&c);
++    GpuDtEnv env = full_area();
++
++    /* Flat triangle (0,0) (16,0) (0,16): rows 0..15 with widths 15..0.
++     * 16 rows x 1.00 = 64q; narrow-span extras for widths 1..7 = 29q;
++     * pixel pairs sum to 128 x 0.50 = 256q. Setup 10 clocks = 40q. */
++    {
++        const uint32_t w[] = { 0x20000000u, xy(0, 0), xy(16, 0), xy(0, 16) };
++        GpuDtCost k = gpu_dt_command(&c, &env, w);
++        expect("flat triangle setup", k.setup_q, 40);
++        expect("flat triangle draw", k.draw_q, 349 + CMD_POLY);
++    }
++    /* Same triangle above the drawing area: 16 rows x 1.00, no pixels. */
++    {
++        GpuDtEnv e = env;
++        e.area_t = 100;
++        const uint32_t w[] = { 0x20000000u, xy(0, 0), xy(16, 0), xy(0, 16) };
++        expect("triangle outside area", gpu_dt_command(&c, &e, w).draw_q, 64 + CMD_POLY);
++    }
++    /* Gouraud textured triangle setup: 10 + 90 + 150 clocks. */
++    {
++        const uint32_t w[] = { 0x34000000u, xy(0, 0), 0, 0, xy(0, 0), (2u << 7) << 16,
++                               0, xy(0, 0), 0 };
++        expect("gouraud textured setup", gpu_dt_command(&c, &env, w).setup_q, 1000);
++    }
++    /* Fill 32x10: 2 x 16 pixels x 10 rows x 1.00 + 10 rows x 5.00. */
++    {
++        const uint32_t w[] = { 0x02000000u, xy(0, 0), xy(32, 10) };
++        expect("fill", gpu_dt_command(&c, &env, w).draw_q, 280 + CMD_FILL);
++    }
++    /* VRAM copy 8x4, no mask check: 4 x (8 x 1.25 + 19.50). */
++    {
++        const uint32_t w[] = { 0x80000000u, xy(0, 0), xy(64, 0), xy(8, 4) };
++        expect("vram copy", gpu_dt_command(&c, &env, w).draw_q, 472 + CMD_COPY);
++    }
++    /* Textured 15bpp rectangle 16x2: rows 2 x (1.00 + 16 x 0.50) = 72q;
++     * 4 cache lines per row, 8 misses x 8.25 = 264q. Again: all hits. */
++    {
++        const uint32_t w[] = { 0x64808080u, xy(0, 0), 0, xy(16, 2) };
++        expect("15bpp rect cold", gpu_dt_command(&c, &env, w).draw_q, 336 + CMD_RECT);
++        expect("15bpp rect warm", gpu_dt_command(&c, &env, w).draw_q, 72 + CMD_RECT);
++        const uint32_t clear[] = { 0x01000000u };
++        gpu_dt_command(&c, &env, clear);
++        expect("15bpp rect after GP0(01h)", gpu_dt_command(&c, &env, w).draw_q, 336 + CMD_RECT);
++        /* A different texture page flushes, coming back misses again. */
++        GpuDtEnv p1 = env;
++        p1.texpage |= 1u;
++        expect("15bpp rect page 1", gpu_dt_command(&c, &p1, w).draw_q, 336 + CMD_RECT);
++        expect("15bpp rect back to page 0", gpu_dt_command(&c, &env, w).draw_q, 336 + CMD_RECT);
++    }
++    /* 4bpp rectangle 8x1, CLUT 0x1234: CLUT 16 halfwords = 64q; 8 texels
++     * are 2 halfwords, one cache line: 10.00 = 40q; row 1.00 + 8 x 0.50. */
++    {
++        GpuDtEnv e = env;
++        e.texpage = 0;
++        const uint32_t w[] = { 0x64808080u, xy(0, 0), 0x1234u << 16, xy(8, 1) };
++        expect("4bpp rect cold", gpu_dt_command(&c, &e, w).draw_q, 124 + CMD_RECT);
++        expect("4bpp rect warm", gpu_dt_command(&c, &e, w).draw_q, 20 + CMD_RECT);
++        /* 8bpp with the same CLUT: the 10h-FFh line loads (240 halfwords). */
++        e.texpage = 1u << 7;
++        uint32_t q = gpu_dt_command(&c, &e, w).draw_q;
++        expect("8bpp rect, colours 10h-FFh load", q, 960 + 40 + 20 + CMD_RECT);
++    }
++    /* Horizontal mono line (0,0)-(9,0): setup 40; 10 pixels x 1.00 + one
++     * scanline x 2.00. */
++    {
++        const uint32_t w[] = { 0x40000000u, xy(0, 0), xy(9, 0) };
++        GpuDtCost k = gpu_dt_command(&c, &env, w);
++        expect("line setup", k.setup_q, 160);
++        expect("line draw", k.draw_q, 48 + CMD_LINE);
++    }
++    /* Steep semi-transparent Gouraud segment (0,0)-(0,3): setup 100; 4
++     * pixels x 2.00 + 4 scanlines x 5.50. A polyline segment: no command
++     * term. */
++    {
++        GpuDtCost k = gpu_dt_line(&env, 0, 0, 0, 3, 1, 1);
++        expect("steep line setup", k.setup_q, 400);
++        expect("steep line draw", k.draw_q, 32 + 88);
++    }
++    /* Linked-list DMA: 12 clocks per header, 10 more before a node's first
++     * payload word, 1 per word. */
++    expect("empty node", dma_gpu_ll_node_cycles(0), 12);
++    expect("one-word node", dma_gpu_ll_node_cycles(1), 23);
++    expect("16-word node", dma_gpu_ll_node_cycles(16), 38);
++    if (failures) {
++        printf("%d failure(s)\n", failures);
++        return 1;
++    }
++    printf("gpu_draw_time_test: all passed\n");
++    return 0;
++}

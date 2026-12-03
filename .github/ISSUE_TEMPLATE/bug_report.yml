@@ -1,0 +1,55 @@
+name: Bug report
+description: The build fails, the game crashes, or something plays wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't attach disc images, game files, generated C, screenshots or videos
+        of the game. Describe what you see instead.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where does it go wrong?
+      options:
+        - Disc check (verify-disc)
+        - Generate
+        - Compile
+        - Starting the game
+        - In the front end (menus, videos)
+        - In a match
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and GPU
+      placeholder: Windows 11, RTX 4070 / Ubuntu 24.04, Intel UHD
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse --short HEAD`
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and how to get there
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Build log
+      description: For build problems, attach `build-log.txt` from `python tools/build_local.py --log build-log.txt`.
+  - type: checkboxes
+    id: disc
+    attributes:
+      label: Disc
+      options:
+        - label: My disc image passed the build's disc check (USA SLUS-00658, .cue/.bin).
+          required: true

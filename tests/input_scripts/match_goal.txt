@@ -1,0 +1,38 @@
+# Goal replay pacing: language select -> TUSSLE -> team select -> weapon setup -> match
+# (same presses as match_clock.txt up to the kickoff, match ~7420), then CROSS taps
+# every 150 frames up to frame 8350 so the human player releases the ball (an idle
+# player holding it stalls play and the clock), then no input: the CPU team's goal
+# (~8380 on the psx-spx GPU timing model, framework 0004 rework, 2026-12-02), the
+# sponsor card and every replay camera angle play out unskipped.
+# Measure with tools/dbgtrace.py replay (debug-tools build, --debug-server); compare
+# with tools/ds_replay_pace.py in DuckStation. The goal frame depends on guest timing:
+# re-check it (wtrace of the replay flag 0x800AFA1A) after timing changes.
+# Run through tools/scripted_run.py: fresh blank memory cards, never saves/ (W5).
+4500 CROSS
+4506 -
+5200 CROSS
+5206 -
+5600 CROSS
+5606 -
+5800 CROSS
+5806 -
+6000 CROSS
+6006 -
+6200 CROSS
+6206 -
+6400 CROSS
+6406 -
+7400 CROSS
+7406 -
+7600 CROSS
+7606 -
+7750 CROSS
+7756 -
+7900 CROSS
+7906 -
+8050 CROSS
+8056 -
+8200 CROSS
+8206 -
+8350 CROSS
+8356 -

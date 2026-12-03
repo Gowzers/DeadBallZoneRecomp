@@ -1,0 +1,1037 @@
+From c6132804c873345f7195d56d09f4f1330dbc51a0 Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 10/11] Vertical HUD offsets: psx_mod_offset_hud_primitive_y
+
+A title plugin can move an owned screen-space packet vertically when it is
+drawn: equal offsets translate any drawing packet (except a polyline),
+unequal offsets move the top and bottom edge of an axis-aligned quad or a
+flat variable rectangle, so a Gouraud band shrinks with its whole gradient.
+
+Render-only and word guarded like the HUD anchors (expires after two
+frames, cleared on reset/load, part of the render-pass checkpoint). Applied
+to the parsed vertices before every other screen transform, so reveal-edge
+bands and HUD anchors follow; the command words, guest RAM and the GPU
+drawing-time model are untouched. Works in every display mode, including
+native 4:3. ws_tag_stats reports hud_offset.
+
+Test: ws_hud_offset_exec_test through the real GP0 handlers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/ADAPTIVE_SCREEN_MASKS.md            |  11 +
+ runtime/CMakeLists.txt                   |  16 ++
+ runtime/include/gpu.h                    |   3 +
+ runtime/include/mod_plugins.h            |  14 +
+ runtime/include/ws_hud_offset.h          | 176 ++++++++++++
+ runtime/src/debug_server.c               |  16 +-
+ runtime/src/gpu.c                        |  85 ++++++
+ runtime/src/mod_runtime.cpp              |   5 +
+ runtime/tests/test_mod_resident.cpp      |   1 +
+ runtime/tests/test_mod_runtime.cpp       |   1 +
+ runtime/tests/test_netplay_view_mods.cpp |   1 +
+ runtime/tests/test_pgxp_session.cpp      |   1 +
+ runtime/tests/test_ws_hud_offset_exec.c  | 342 +++++++++++++++++++++++
+ 13 files changed, 665 insertions(+), 7 deletions(-)
+ create mode 100644 runtime/include/ws_hud_offset.h
+ create mode 100644 runtime/tests/test_ws_hud_offset_exec.c
+
+diff --git a/docs/ADAPTIVE_SCREEN_MASKS.md b/docs/ADAPTIVE_SCREEN_MASKS.md
+index 863f54c1..26dffa47 100644
+--- a/docs/ADAPTIVE_SCREEN_MASKS.md
++++ b/docs/ADAPTIVE_SCREEN_MASKS.md
+@@ -13,6 +13,7 @@ The public functions in `runtime/include/mod_plugins.h` are:
+ | `psx_mod_tag_reveal_edge_quad(prim, edges)` | Grow an owned axis-aligned flat quad, a textured quad whose four UVs name one texel, or a Gouraud quad, from a left/right boundary that already reaches the canonical edge to the visible reveal edge. |
+ | `psx_mod_tag_radial_screen_mask_quad(prim, scale)` | Scale an owned flat/Gouraud quad about the display centre; tag every piece of the transition. |
+ | `psx_mod_anchor_hud_primitive(prim, anchor)` | Translate left/right HUD by the visible side margin, or preserve centered text with `anchor == 0`. |
++| `psx_mod_offset_hud_primitive_y(prim, dy_top, dy_bottom)` | Move an owned packet vertically when drawn: equal offsets translate it, unequal ones move the top and bottom edge of an axis-aligned quad (Gouraud gradients are squeezed, not cut) or flat variable rectangle. Applies in every display mode, native 4:3 included. |
+ | `psx_mod_widescreen_view_x_margin()` | Return the configured visible per-side reveal, excluding culling safety guards. |
+ 
+ `prim` addresses the packet word immediately before the GP0 color/command.
+@@ -69,3 +70,13 @@ expanded-RAM identity, radial transforms, expiration and packet reuse.
+ The MediEvil II integration independently checked full-width museum bars
+ and identical subtitle glyph packets/bounds at 4:3, 16:9, 21:9 and 32:9.
+ That live evidence does not qualify every game's transitions or HUD.
++
++Vertical offsets (`psx_mod_offset_hud_primitive_y`) are a layout service, not
++a widescreen one: a title can raise its HUD into the overscan margin at any
++aspect. They change the parsed vertices of the executing packet before every
++other screen transform (reveal-edge bands, HUD anchors and the draw offset
++follow), never the command words, so guards and the GPU drawing-time model
++see the guest's packet. Polylines, slanted quads and fixed-size sprites with
++unequal offsets are refused at tag time. `runtime/tests/test_ws_hud_offset_exec.c`
++covers translation, the shrunk Gouraud band with and without reveal edges,
++anchor plus offset, rectangles, sprites, lines, refusals, guard, expiry and reset.
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 63484b37..e75e97b1 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -1907,6 +1907,22 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
+             $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
+     endif()
+     add_test(NAME ws_reveal_edge_exec_test COMMAND ws_reveal_edge_exec_test)
++    # Vertical HUD offsets through the real GP0 handlers.
++    add_executable(ws_hud_offset_exec_test
++        tests/test_ws_hud_offset_exec.c
++        src/psx_video_timing.c
++        src/gpu_timeline.c)
++    target_include_directories(ws_hud_offset_exec_test PRIVATE include src)
++    if(UNIX)
++        target_link_libraries(ws_hud_offset_exec_test PRIVATE m)
++    endif()
++    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
++        target_compile_options(ws_hud_offset_exec_test PRIVATE
++            -ffunction-sections -fdata-sections)
++        target_link_options(ws_hud_offset_exec_test PRIVATE
++            $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
++    endif()
++    add_test(NAME ws_hud_offset_exec_test COMMAND ws_hud_offset_exec_test)
+ 
+     add_executable(mod_gpu_dma_aperture_test
+         tests/test_mod_gpu_dma_aperture.c
+diff --git a/runtime/include/gpu.h b/runtime/include/gpu.h
+index b15c9248..101b75df 100644
+--- a/runtime/include/gpu.h
++++ b/runtime/include/gpu.h
+@@ -614,6 +614,9 @@ void gpu_ws_tag_screen_mask_quad(uint32_t prim);
+  * UI layout. Packet guarded, expires after two frames, cleared on
+  * reset/load, inert outside native-wide. */
+ void gpu_ws_tag_reveal_edge_quad(uint32_t prim, int edges);
++/* Render-only vertical offsets of a tagged packet (ws_hud_offset.h). */
++void gpu_ws_offset_hud_prim_y(uint32_t prim, int dy_top, int dy_bottom);
++void gpu_ws_get_hud_offset_tag_stats(GpuWsTagStats *out);
+ /* Title-owned flat/Gouraud radial screen mask. Render-only scale about the
+  * display centre; guest coordinates and timing stay unchanged. Scale >= 1,
+  * inert at 4:3, packet guarded and reset alongside other transient tags. */
+diff --git a/runtime/include/mod_plugins.h b/runtime/include/mod_plugins.h
+index 3b1f7ef1..a26512a7 100644
+--- a/runtime/include/mod_plugins.h
++++ b/runtime/include/mod_plugins.h
+@@ -472,6 +472,20 @@ enum {
+     PSX_MOD_REVEAL_EDGE_RIGHT = 2
+ };
+ void psx_mod_tag_reveal_edge_quad(uint32_t primitive, int edges);
++/* Move a screen-space packet (P_TAG address) vertically when it is drawn.
++ * dy_top applies to the vertices on its top edge, dy_bottom to those on its
++ * bottom edge (screen pixels, |dy| <= 512). Equal values translate any
++ * drawing packet except a polyline. Unequal values resize an axis-aligned
++ * quad (flat, Gouraud or textured; a Gouraud band keeps its whole authored
++ * gradient, squeezed) or a flat variable-size rectangle (GP0 0x60-0x63),
++ * and must leave a positive height; other shapes are refused. Applied to
++ * the parsed vertices before every other screen transform, so reveal-edge
++ * bands and HUD anchors follow the new rows. Render-only: guest words, RAM
++ * and GPU drawing time are unchanged. Word guarded, expires after two
++ * frames, cleared on reset/load. Works in every display mode, including
++ * native 4:3. Independent of psx_mod_anchor_hud_primitive (both may apply). */
++void psx_mod_offset_hud_primitive_y(uint32_t primitive, int32_t dy_top,
++                                    int32_t dy_bottom);
+ /* Exclude a known world packet from screen-space backdrop stretching, even
+  * if it sorts before the first shaded polygon. Zero clears a recycled tag. */
+ void psx_mod_tag_world_primitive(uint32_t primitive, int is_world);
+diff --git a/runtime/include/ws_hud_offset.h b/runtime/include/ws_hud_offset.h
+new file mode 100644
+index 00000000..1e5a98b2
+--- /dev/null
++++ b/runtime/include/ws_hud_offset.h
+@@ -0,0 +1,176 @@
++#ifndef PSXRECOMP_WS_HUD_OFFSET_H
++#define PSXRECOMP_WS_HUD_OFFSET_H
++
++/* Producer-owned vertical HUD offsets (psx_mod_offset_hud_primitive_y).
++ *
++ * A title plugin names a screen-space packet (P_TAG address) and two render
++ * offsets: dy_top for the vertices on the packet's top edge, dy_bottom for
++ * those on its bottom edge. Equal values translate any drawing packet;
++ * unequal values resize an axis-aligned quad or a variable-size flat
++ * rectangle, so a gradient band can be shortened without losing any of its
++ * authored colours. Render-only: guest words, RAM and GPU timing never see
++ * the offset. Word guarded and expiring like the HUD anchors, and independent
++ * of the widescreen mode (also applies at native 4:3). */
++
++#include "ws_hud_anchor.h"
++#include "ws_prepass_guard.h"
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define WS_HUD_OFFSET_MAX 512
++
++typedef struct {
++    uint32_t command_addr;
++    uint32_t frame;
++    int16_t dy_top, dy_bottom;
++    uint8_t used;
++    WsPrepassPacketGuard guard;
++} WsHudOffsetTag;
++
++static inline int32_t ws_hud_offset_vy(uint32_t word) {
++    return (int32_t)(int16_t)(uint16_t)(word >> 16);
++}
++
++/* Vertex y of a polygon packet (GP0 0x20-0x3F); returns the vertex count. */
++static inline int ws_hud_offset_poly_ys(const uint32_t *words, uint32_t count,
++                                        int32_t y[4]) {
++    const uint32_t op = words[0] >> 24;
++    const int verts = (op & 0x08u) ? 4 : 3;
++    const int shaded = (op & 0x10u) != 0, textured = (op & 0x04u) != 0;
++    uint32_t at = 1;
++    for (int v = 0; v < verts; v++) {
++        if (shaded && v > 0) at++;
++        if (at >= count) return 0;
++        y[v] = ws_hud_offset_vy(words[at++]);
++        if (textured) at++;
++    }
++    return verts;
++}
++
++/* Two distinct y values, each held by exactly two of the four vertices. */
++static inline int ws_hud_offset_two_rows(const int32_t y[4], int32_t *lo,
++                                         int32_t *hi) {
++    int32_t a = y[0], b = y[0];
++    for (int i = 1; i < 4; i++) {
++        if (y[i] < a) a = y[i];
++        if (y[i] > b) b = y[i];
++    }
++    if (a == b) return 0;
++    int na = 0, nb = 0;
++    for (int i = 0; i < 4; i++) {
++        if (y[i] == a) na++;
++        else if (y[i] == b) nb++;
++        else return 0;
++    }
++    if (na != 2 || nb != 2) return 0;
++    *lo = a;
++    *hi = b;
++    return 1;
++}
++
++/* May this packet carry these offsets? Polylines are refused (their vertex
++ * stream is open-ended); unequal offsets need an axis-aligned quad that
++ * keeps a positive height, or a flat variable-size rectangle (0x60-0x63). */
++static inline int ws_hud_offset_packet_ok(const uint32_t *words, uint32_t count,
++                                          int dy_top, int dy_bottom) {
++    if (!words || count < 2u) return 0;
++    if (dy_top < -WS_HUD_OFFSET_MAX || dy_top > WS_HUD_OFFSET_MAX ||
++        dy_bottom < -WS_HUD_OFFSET_MAX || dy_bottom > WS_HUD_OFFSET_MAX)
++        return 0;
++    const uint32_t op = words[0] >> 24;
++    if (op < 0x20u || op > 0x7Fu) return 0;
++    if (op >= 0x40u && op <= 0x5Fu && (op & 0x08u)) return 0;
++    if (dy_top == dy_bottom) return 1;
++    if (op >= 0x20u && op <= 0x3Fu && (op & 0x08u)) {
++        int32_t y[4], lo, hi;
++        if (ws_hud_offset_poly_ys(words, count, y) != 4 ||
++            !ws_hud_offset_two_rows(y, &lo, &hi))
++            return 0;
++        return hi + dy_bottom > lo + dy_top;
++    }
++    if (op >= 0x60u && op <= 0x63u && count >= 3u) {
++        const int32_t h = (int32_t)((words[2] >> 16) & 0xFFFFu);
++        return h + dy_bottom - dy_top > 0;
++    }
++    return 0;
++}
++
++/* Apply to the parsed vertex y of an executing packet. Unequal offsets only
++ * act on an axis-aligned four-vertex shape (as admitted at tag time). */
++static inline void ws_hud_offset_apply_ys(int32_t *y, int count, int dy_top,
++                                          int dy_bottom) {
++    if (!y || count <= 0) return;
++    if (dy_top == dy_bottom) {
++        for (int i = 0; i < count; i++) y[i] += dy_top;
++        return;
++    }
++    int32_t lo, hi;
++    if (count != 4 || !ws_hud_offset_two_rows(y, &lo, &hi)) return;
++    for (int i = 0; i < 4; i++) y[i] += y[i] == lo ? dy_top : dy_bottom;
++}
++
++static inline void ws_hud_offset_clear(WsHudOffsetTag *tags, uint32_t count) {
++    if (!tags) return;
++    for (uint32_t i = 0; i < count; i++) tags[i].used = 0;
++}
++
++static inline void ws_hud_offset_insert(WsHudOffsetTag *tags, uint32_t count,
++                                        uint32_t command_addr, int dy_top,
++                                        int dy_bottom,
++                                        const WsPrepassPacketGuard *guard,
++                                        uint32_t frame) {
++    if (!tags || !count || !guard) return;
++    uint32_t idx = ws_hud_anchor_slot(command_addr) & (count - 1u);
++    uint32_t victim = idx;
++    for (uint32_t i = 0; i < WS_HUD_ANCHOR_PROBES && i < count; i++) {
++        uint32_t j = (idx + i) & (count - 1u);
++        const WsHudOffsetTag *tag = &tags[j];
++        if (!tag->used || tag->command_addr == command_addr) {
++            victim = j;
++            break;
++        }
++        if (frame - tag->frame > WS_HUD_ANCHOR_FRESH_FRAMES)
++            victim = j;
++    }
++    tags[victim].used = 1;
++    tags[victim].command_addr = command_addr;
++    tags[victim].frame = frame;
++    tags[victim].dy_top = (int16_t)dy_top;
++    tags[victim].dy_bottom = (int16_t)dy_bottom;
++    tags[victim].guard = *guard;
++}
++
++/* WS_HUD_ANCHOR_HIT / ABSENT / STALE / GUARD_MISMATCH (ws_hud_anchor.h). */
++static inline int ws_hud_offset_lookup_result(const WsHudOffsetTag *tags,
++                                              uint32_t count,
++                                              uint32_t command_addr,
++                                              const uint32_t *words,
++                                              uint32_t word_count,
++                                              uint32_t frame, int *dy_top,
++                                              int *dy_bottom) {
++    if (!tags || !count || !words) return WS_HUD_ANCHOR_ABSENT;
++    uint32_t idx = ws_hud_anchor_slot(command_addr) & (count - 1u);
++    for (uint32_t i = 0; i < WS_HUD_ANCHOR_PROBES && i < count; i++) {
++        const WsHudOffsetTag *tag = &tags[(idx + i) & (count - 1u)];
++        if (!tag->used || tag->command_addr != command_addr) continue;
++        if (tag->frame > frame ||
++            frame - tag->frame > WS_HUD_ANCHOR_FRESH_FRAMES)
++            return WS_HUD_ANCHOR_STALE;
++        if (!ws_prepass_packet_matches(&tag->guard, words, word_count))
++            return WS_HUD_ANCHOR_GUARD_MISMATCH;
++        if (dy_top) *dy_top = tag->dy_top;
++        if (dy_bottom) *dy_bottom = tag->dy_bottom;
++        return WS_HUD_ANCHOR_HIT;
++    }
++    return WS_HUD_ANCHOR_ABSENT;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
+index 7d51fc93..82105930 100644
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -8995,19 +8995,21 @@ static void handle_ws_hud_mode(int id, const char *json)
+ 
+ /* Explicit HUD-anchor / background tag pipeline counters (always on):
+  *   {"cmd":"ws_tag_stats"}
+- * -> hud / background: tag_calls, tag_rejected, hit, stale, guard_mismatch,
++ * -> hud / background / hud_roles / world_roles / hud_offset: tag_calls,
++ *    tag_rejected, hit, stale, guard_mismatch,
+  *    last_tag_frame, last_hit_frame. A title plugin that tags but never hits
+  *    is either tagging the wrong address or rewriting packets after tagging. */
+ static void handle_ws_tag_stats(int id, const char *json)
+ {
+     (void)json;
+-    GpuWsTagStats hud, bg, hud_roles, world_roles;
++    GpuWsTagStats hud, bg, hud_roles, world_roles, hud_offset;
+     gpu_ws_get_tag_stats(&hud, &bg);
+     extern void gpu_ws_get_role_stats(GpuWsTagStats*, GpuWsTagStats*);
+     gpu_ws_get_role_stats(&hud_roles, &world_roles);
+-    const GpuWsTagStats *s[4] = { &hud, &bg, &hud_roles, &world_roles };
+-    char part[4][256];
+-    for (int i = 0; i < 4; i++)
++    gpu_ws_get_hud_offset_tag_stats(&hud_offset);
++    const GpuWsTagStats *s[5] = { &hud, &bg, &hud_roles, &world_roles, &hud_offset };
++    char part[5][256];
++    for (int i = 0; i < 5; i++)
+         snprintf(part[i], sizeof part[i],
+                  "{\"tag_calls\":%llu,\"tag_rejected\":%llu,\"hit\":%llu,"
+                  "\"stale\":%llu,\"guard_mismatch\":%llu,"
+@@ -9018,8 +9020,8 @@ static void handle_ws_tag_stats(int id, const char *json)
+                  (unsigned long long)s[i]->stale,
+                  (unsigned long long)s[i]->guard_mismatch,
+                  s[i]->last_tag_frame, s[i]->last_hit_frame);
+-    send_fmt("{\"id\":%d,\"ok\":true,\"frame\":%llu,\"hud\":%s,\"background\":%s,\"hud_roles\":%s,\"world_roles\":%s}",
+-             id, (unsigned long long)s_frame_count, part[0], part[1], part[2], part[3]);
++    send_fmt("{\"id\":%d,\"ok\":true,\"frame\":%llu,\"hud\":%s,\"background\":%s,\"hud_roles\":%s,\"world_roles\":%s,\"hud_offset\":%s}",
++             id, (unsigned long long)s_frame_count, part[0], part[1], part[2], part[3], part[4]);
+ }
+ 
+ /* Kernel-image bless state: {"cmd":"kernel_bless"} ->
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index deb05eeb..c5b0b503 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -45,6 +45,7 @@
+ #include "ws_backdrop_extent.h"
+ #include "ws_prepass_guard.h"
+ #include "ws_hud_anchor.h"
++#include "ws_hud_offset.h"
+ #include "ws_gte_sxy.h"
+ #include "ws_repeat_rect.h"
+ #include "ws_feedback_rect.h"
+@@ -251,6 +252,8 @@ static WsHudAnchorTag ws_reveal_clear_tags[WS_HUD_ANCHOR_TABLE_SIZE];
+ static WsHudAnchorTag ws_screen_mask_tags[WS_HUD_ANCHOR_TABLE_SIZE];
+ static WsHudAnchorTag ws_reveal_edge_tags[WS_HUD_ANCHOR_TABLE_SIZE];
+ static int ws_reveal_edge_tags_used;   /* skip the lookup until a title tags */
++static WsHudOffsetTag ws_hud_offset_tags[WS_HUD_ANCHOR_TABLE_SIZE];
++static int ws_hud_offset_tags_used;    /* skip the lookup until a title tags */
+ static WsRadialScreenMaskTag ws_radial_screen_mask_tags[WS_RADIAL_MASK_TAG_COUNT];
+ static WsRepeatRectTag ws_repeat_rect_tags[WS_REPEAT_RECT_TAG_TABLE_SIZE];
+ static WsRepeatRectTag ws_feedback_rect_tags[WS_REPEAT_RECT_TAG_TABLE_SIZE];
+@@ -2916,6 +2919,63 @@ void gpu_ws_tag_reveal_edge_quad(uint32_t prim, int edges) {
+     ws_reveal_edge_tags_used = 1;
+ }
+ 
++/* ---- Producer-owned vertical HUD offsets (ws_hud_offset.h) ---------------
++ * Render-only: applied to the parsed vertices of the executing packet, never
++ * to gp0_cmd_buf (the drawing-time model and every guard read the guest
++ * words). Independent of the widescreen mode, so a title can lay its HUD out
++ * differently at native 4:3 too. */
++static GpuWsTagStats ws_hud_offset_tag_stats;
++void gpu_ws_get_hud_offset_tag_stats(GpuWsTagStats *out) {
++    if (out) *out = ws_hud_offset_tag_stats;
++}
++
++void gpu_ws_offset_hud_prim_y(uint32_t prim, int dy_top, int dy_bottom) {
++    ws_hud_offset_tag_stats.tag_calls++;
++    uint32_t words[12], count = 0;
++    if ((prim & 3u) || prim > UINT32_MAX - 4u ||
++        !ws_hud_command_words(prim + 4u, words, &count) ||
++        !ws_hud_offset_packet_ok(words, count, dy_top, dy_bottom)) {
++        ws_hud_offset_tag_stats.tag_rejected++;
++        return;
++    }
++    WsPrepassPacketGuard guard = ws_prepass_packet_guard(words, count);
++    ws_hud_offset_insert(ws_hud_offset_tags, WS_HUD_ANCHOR_TABLE_SIZE,
++                         GPU_RAM_KEY(prim + 4u), dy_top, dy_bottom, &guard,
++                         (uint32_t)s_frame_count);
++    ws_hud_offset_tags_used = 1;
++    ws_hud_offset_tag_stats.last_tag_frame = (uint32_t)s_frame_count;
++}
++
++/* Offsets tagged on the executing packet; 0 when untagged. */
++static int ws_hud_offset_current(int *dy_top, int *dy_bottom) {
++    if (!ws_hud_offset_tags_used || gp0_cmd_source_addr == UINT32_MAX ||
++        gp0_words_needed <= 0 || gp0_words_needed > 12)
++        return 0;
++    uint32_t command_addr = gp0_cmd_source_addr & 0x1FFFFFFFu;
++    if ((command_addr & 3u) ||
++        (command_addr >= psx_ram_live_bytes() &&
++         !psx_mod_gpu_dma_memory_contains(command_addr, 4u))) return 0;
++    int result = ws_hud_offset_lookup_result(
++        ws_hud_offset_tags, WS_HUD_ANCHOR_TABLE_SIZE, GPU_RAM_KEY(command_addr),
++        gp0_cmd_buf, (uint32_t)gp0_words_needed, (uint32_t)s_frame_count,
++        dy_top, dy_bottom);
++    ws_tag_stats_note_lookup(&ws_hud_offset_tag_stats, result);
++    return result == WS_HUD_ANCHOR_HIT;
++}
++static void ws_hud_offset_vertices(int32_t *vy, int count) {
++    int top, bottom;
++    if (ws_hud_offset_current(&top, &bottom))
++        ws_hud_offset_apply_ys(vy, count, top, bottom);
++}
++/* Rectangles and fixed-size sprites: h is non-NULL only for the flat
++ * variable-size rectangle, the one rect shape a tag may resize. */
++static void ws_hud_offset_rect(int32_t *y, int *h) {
++    int top, bottom;
++    if (!ws_hud_offset_current(&top, &bottom)) return;
++    *y += top;
++    if (h) *h += bottom - top;
++}
++
+ void gpu_ws_tag_radial_screen_mask_quad(uint32_t prim, float scale) {
+     if (!ws_native_wide_configured() || (prim & 3u) || prim > UINT32_MAX - 4u)
+         return;
+@@ -4262,6 +4322,8 @@ static void gpu_reset_state(int clear_vram) {
+     ws_hud_anchor_clear(ws_screen_mask_tags, WS_HUD_ANCHOR_TABLE_SIZE);
+     ws_hud_anchor_clear(ws_reveal_edge_tags, WS_HUD_ANCHOR_TABLE_SIZE);
+     ws_reveal_edge_tags_used = 0;
++    ws_hud_offset_clear(ws_hud_offset_tags, WS_HUD_ANCHOR_TABLE_SIZE);
++    ws_hud_offset_tags_used = 0;
+     ws_radial_mask_clear(ws_radial_screen_mask_tags);
+     ws_repeat_rect_tag_clear(ws_repeat_rect_tags);
+     ws_repeat_rect_tag_clear(ws_feedback_rect_tags);
+@@ -5532,6 +5594,7 @@ static void gp0_exec_mono_tri(void) {
+         parse_vertex(gp0_cmd_buf[1 + i], &vx[i], &vy[i]);
+     }
+     if (gpu_triangle_rejected(vx, vy, 0, 1, 2)) return;
++    ws_hud_offset_vertices(vy, 3);
+     ws_auto_ui_transform_part(vx, vy, 3);
+     ws_nw_hud_shift_vertices(vx, 3);
+     for (int i = 0; i < 3; i++) {
+@@ -5577,6 +5640,7 @@ static void gp0_exec_mono_quad(void) {
+     int rej_a = gpu_triangle_rejected(vx, vy, 0, 1, 2);
+     int rej_b = gpu_triangle_rejected(vx, vy, 2, 1, 3);
+     if (rej_a && rej_b) return;
++    ws_hud_offset_vertices(vy, 4);
+     int radial_mask=ws_nw_radial_mask_transform(vx,vy);
+     int screen_mask=ws_native_wide_active() && gp0_cmd_source_addr != UINT32_MAX &&
+         ws_hud_anchor_lookup(ws_screen_mask_tags, WS_HUD_ANCHOR_TABLE_SIZE,
+@@ -5692,6 +5756,7 @@ static void gp0_exec_shaded_tri(void) {
+         parse_vertex(gp0_cmd_buf[1 + i * 2], &vx[i], &vy[i]);
+     }
+     if (gpu_triangle_rejected(vx, vy, 0, 1, 2)) return;
++    ws_hud_offset_vertices(vy, 3);
+     ws_auto_ui_transform_part(vx, vy, 3);
+     ws_nw_hud_shift_vertices(vx, 3);
+     for (int i = 0; i < 3; i++) {
+@@ -5750,6 +5815,7 @@ static void gp0_exec_shaded_quad(void) {
+     int rej_a = gpu_triangle_rejected(vx, vy, 0, 1, 2);
+     int rej_b = gpu_triangle_rejected(vx, vy, 2, 1, 3);
+     if (rej_a && rej_b) return;
++    ws_hud_offset_vertices(vy, 4);
+     int radial_mask=ws_nw_radial_mask_transform(vx,vy);
+     const int reveal_edges = radial_mask ? 0 : ws_nw_reveal_edges(8u);
+     /* Reveal edges: only the part outside the authored quad, in its own OT
+@@ -5917,6 +5983,7 @@ static void gp0_exec_textured_tri(void) {
+     uint16_t tpage = tpage_word & 0x1FF;
+     set_tpage_from_poly(tpage_word);   /* latches even for size-rejected polys */
+     if (gpu_triangle_rejected(vx, vy, 0, 1, 2)) return;
++    ws_hud_offset_vertices(vy, 3);
+     ws_auto_ui_transform_part(vx, vy, 3);
+ 
+     ws_nw_hud_shift_vertices(vx, 3);
+@@ -5962,6 +6029,7 @@ static void gp0_exec_textured_quad(void) {
+     int rej_a = gpu_triangle_rejected(vx, vy, 0, 1, 2);
+     int rej_b = gpu_triangle_rejected(vx, vy, 2, 1, 3);
+     if (rej_a && rej_b) return;
++    ws_hud_offset_vertices(vy, 4);
+ 
+     /* Widescreen: tagged billboard quads carry CPU-computed pixel offsets the
+      * GTE squash never saw — re-squash every X around the prim's anchor. */
+@@ -6085,6 +6153,7 @@ static void gp0_exec_shaded_textured_tri(void) {
+     uint16_t tpage = tpage_word & 0x1FF;
+     set_tpage_from_poly(tpage_word);   /* latches even for size-rejected polys */
+     if (gpu_triangle_rejected(vx, vy, 0, 1, 2)) return;
++    ws_hud_offset_vertices(vy, 3);
+     ws_auto_ui_transform_part(vx, vy, 3);
+ 
+     ws_nw_hud_shift_vertices(vx, 3);
+@@ -6156,6 +6225,7 @@ static void gp0_exec_shaded_textured_quad(void) {
+     int rej_a = gpu_triangle_rejected(vx, vy, 0, 1, 2);
+     int rej_b = gpu_triangle_rejected(vx, vy, 2, 1, 3);
+     if (rej_a && rej_b) return;
++    ws_hud_offset_vertices(vy, 4);
+ 
+     ws_screen_transform_quad(vx);
+     ws_auto_ui_transform_quad(vx, vy);
+@@ -6197,6 +6267,7 @@ static void gp0_exec_mono_line(void) {
+     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
+     parse_vertex(gp0_cmd_buf[2], &x1, &y1);
+     if (psx_gpu_line_oversize(x0, y0, x1, y1)) return;
++    { int32_t ly[2] = { y0, y1 }; ws_hud_offset_vertices(ly, 2); y0 = ly[0]; y1 = ly[1]; }
+     if (x0 == x1 && ws_local_viewport_divider(x0, y0 < y1 ? y0 : y1,
+             x0 + 1, (y0 > y1 ? y0 : y1) + 1, color, semi_trans)) {
+         gr_wide_disable_target();
+@@ -6228,6 +6299,7 @@ static void gp0_exec_shaded_line(void) {
+     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
+     parse_vertex(gp0_cmd_buf[3], &x1, &y1);
+     if (psx_gpu_line_oversize(x0, y0, x1, y1)) return;
++    { int32_t ly[2] = { y0, y1 }; ws_hud_offset_vertices(ly, 2); y0 = ly[0]; y1 = ly[1]; }
+     int32_t vx[2] = { x0, x1 };
+     ws_nw_hud_shift_vertices(vx, 2);
+     x0 = vx[0]; x1 = vx[1];
+@@ -6258,6 +6330,7 @@ static void gp0_exec_mono_rect(void) {
+         ws_nw_sync_target();
+         return;
+     }
++    ws_hud_offset_rect(&y0, &h);
+     ws_expand_fullscreen_rect(&x0, y0, &w, h);
+     /* Same auto_ui squash the textured rect path gets. Without it a flat
+      * -coloured HUD mark keeps its 4:3 X while the textured primitives of the
+@@ -6364,6 +6437,7 @@ static void gp0_exec_textured_rect(void) {
+     int h = (gp0_cmd_buf[3] >> 16) & 0x1FF;
+     if (w > 1023) w = 1023;
+     if (h > 511)  h = 511;
++    ws_hud_offset_rect(&y0, NULL);
+     ws_clear_tagged_rect_reveal(y0 + draw_offset_y, h);
+ 
+     const WsTag *tile_tag = ws_screen_tag();
+@@ -6444,6 +6518,7 @@ static void gp0_exec_mono_dot(void) {
+     uint16_t color = rgb888_to_rgb555(gp0_cmd_buf[0] & 0xFFFFFFu);
+     int32_t x, y;
+     parse_vertex(gp0_cmd_buf[1], &x, &y);
++    ws_hud_offset_rect(&y, NULL);
+     { int dot_h = 1; ws_sprt_fixed_transform(&x, &y, 1, &dot_h); }   /* auto_ui squash; no-op when unadmitted */
+     x += ws_nw_hud_shift(x, 1);
+     x += draw_offset_x; y += draw_offset_y;
+@@ -6459,6 +6534,7 @@ static void gp0_exec_textured_dot(void) {
+     int raw_texture = (gp0_cmd_buf[0] >> 24) & 1;
+     int32_t x0, y0;
+     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
++    ws_hud_offset_rect(&y0, NULL);
+     { int dot_h = 1; (void)ws_sprt_fixed_transform(&x0, &y0, 1, &dot_h); }  /* position only; 1px stays 1px */
+     x0 += ws_nw_hud_shift(x0, 1);
+     x0 += draw_offset_x; y0 += draw_offset_y;
+@@ -6478,6 +6554,7 @@ static void gp0_exec_textured_8x8(void) {
+     int raw_texture = (gp0_cmd_buf[0] >> 24) & 1;
+     int32_t x0, y0;
+     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
++    ws_hud_offset_rect(&y0, NULL);
+     int ws_h = 8;
+     int ws_w = ws_sprt_fixed_transform(&x0, &y0, 8, &ws_h);
+     x0 += ws_nw_hud_shift(x0, 8);   /* native-wide HUD corner re-anchor (no-op else) */
+@@ -6504,6 +6581,7 @@ static void gp0_exec_mono_8x8(void) {
+     uint16_t color = rgb888_to_rgb555(gp0_cmd_buf[0] & 0xFFFFFFu);
+     int32_t x0, y0;
+     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
++    ws_hud_offset_rect(&y0, NULL);
+     int ws_h = 8;
+     int ws_w = ws_sprt_fixed_transform(&x0, &y0, 8, &ws_h);
+     x0 += ws_nw_hud_shift(x0, 8);
+@@ -6523,6 +6601,7 @@ static void gp0_exec_textured_16x16(void) {
+     int raw_texture = (gp0_cmd_buf[0] >> 24) & 1;
+     int32_t x0, y0;
+     parse_vertex(gp0_cmd_buf[1], &x0, &y0);
++    ws_hud_offset_rect(&y0, NULL);
+     /* Never suppress MMX6 BG packets at a guessed finite-map boundary. The
+      * classifier cannot distinguish an authored layer entering the reveal from
+      * a stale ring slot; suppressing here caused the stage-start black flicker. */
+@@ -8883,6 +8962,8 @@ int gpu_snapshot_read(const uint8_t *p, uint32_t len) {
+     ws_hud_anchor_clear(ws_screen_mask_tags, WS_HUD_ANCHOR_TABLE_SIZE);
+     ws_hud_anchor_clear(ws_reveal_edge_tags, WS_HUD_ANCHOR_TABLE_SIZE);
+     ws_reveal_edge_tags_used = 0;
++    ws_hud_offset_clear(ws_hud_offset_tags, WS_HUD_ANCHOR_TABLE_SIZE);
++    ws_hud_offset_tags_used = 0;
+     ws_radial_mask_clear(ws_radial_screen_mask_tags);
+     ws_repeat_rect_tag_clear(ws_repeat_rect_tags);
+     ws_repeat_rect_tag_clear(ws_feedback_rect_tags);
+@@ -8913,6 +8994,7 @@ typedef struct {
+     WsHudAnchorTag ws_reveal_clear_tags[WS_HUD_ANCHOR_TABLE_SIZE];
+     WsHudAnchorTag ws_screen_mask_tags[WS_HUD_ANCHOR_TABLE_SIZE];
+     WsHudAnchorTag ws_reveal_edge_tags[WS_HUD_ANCHOR_TABLE_SIZE];
++    WsHudOffsetTag ws_hud_offset_tags[WS_HUD_ANCHOR_TABLE_SIZE];
+     WsRadialScreenMaskTag ws_radial_screen_mask_tags[WS_RADIAL_MASK_TAG_COUNT];
+     WsRepeatRectTag ws_repeat_rect_tags[WS_REPEAT_RECT_TAG_TABLE_SIZE];
+     WsRepeatRectTag ws_feedback_rect_tags[WS_REPEAT_RECT_TAG_TABLE_SIZE];
+@@ -8925,6 +9007,7 @@ typedef struct {
+     uint32_t ws_background_tag_frame, ws_last_tag_stamp;
+     int ws_background_tags_used;
+     int ws_reveal_edge_tags_used;
++    int ws_hud_offset_tags_used;
+     uint32_t s_bg_phase_frame;
+     int s_bg_phase_over;
+     /* Synthetic GTE/GP0 draws update these signals, and native-wide target
+@@ -8960,6 +9043,7 @@ static void gpu_pass_provenance_transfer(int restore) {
+     PASS_ARRAY(ws_reveal_clear_tags);
+     PASS_ARRAY(ws_screen_mask_tags);
+     PASS_ARRAY(ws_reveal_edge_tags);
++    PASS_ARRAY(ws_hud_offset_tags);
+     PASS_ARRAY(ws_radial_screen_mask_tags);
+     PASS_ARRAY(ws_repeat_rect_tags);
+     PASS_ARRAY(ws_feedback_rect_tags);
+@@ -8972,6 +9056,7 @@ static void gpu_pass_provenance_transfer(int restore) {
+     PASS_VALUE(ws_background_tag_frame);
+     PASS_VALUE(ws_background_tags_used);
+     PASS_VALUE(ws_reveal_edge_tags_used);
++    PASS_VALUE(ws_hud_offset_tags_used);
+     PASS_VALUE(ws_last_tag_stamp);
+     PASS_VALUE(s_bg_phase_frame);
+     PASS_VALUE(s_bg_phase_over);
+diff --git a/runtime/src/mod_runtime.cpp b/runtime/src/mod_runtime.cpp
+index 0f68177b..db6ab606 100644
+--- a/runtime/src/mod_runtime.cpp
++++ b/runtime/src/mod_runtime.cpp
+@@ -4190,6 +4190,11 @@ extern "C" void psx_mod_tag_screen_mask_quad(uint32_t primitive) {
+ extern "C" void psx_mod_tag_reveal_edge_quad(uint32_t primitive, int edges) {
+     gpu_ws_tag_reveal_edge_quad(primitive, edges);
+ }
++extern "C" void psx_mod_offset_hud_primitive_y(uint32_t primitive,
++                                              int32_t dy_top,
++                                              int32_t dy_bottom) {
++    gpu_ws_offset_hud_prim_y(primitive, (int)dy_top, (int)dy_bottom);
++}
+ extern "C" void psx_mod_tag_radial_screen_mask_quad(uint32_t primitive, float scale) {
+     gpu_ws_tag_radial_screen_mask_quad(primitive, scale);
+ }
+diff --git a/runtime/tests/test_mod_resident.cpp b/runtime/tests/test_mod_resident.cpp
+index dd0a1e5c..e2ebbffc 100644
+--- a/runtime/tests/test_mod_resident.cpp
++++ b/runtime/tests/test_mod_resident.cpp
+@@ -71,6 +71,7 @@ extern "C" void gpu_ws_set_manual_view_anchor(int, int) {}
+ extern "C" void gpu_ws_tag_hud_prim(uint32_t, int) {}
+ extern "C" void gpu_ws_tag_screen_mask_quad(uint32_t) {}
+ extern "C" void gpu_ws_tag_reveal_edge_quad(uint32_t, int) {}
++extern "C" void gpu_ws_offset_hud_prim_y(uint32_t, int, int) {}
+ extern "C" { uint64_t s_frame_count = 0; }
+ static uint64_t cycles;
+ extern "C" uint64_t psx_get_cycle_count(void) { return cycles; }
+diff --git a/runtime/tests/test_mod_runtime.cpp b/runtime/tests/test_mod_runtime.cpp
+index eab69138..49378f20 100644
+--- a/runtime/tests/test_mod_runtime.cpp
++++ b/runtime/tests/test_mod_runtime.cpp
+@@ -227,6 +227,7 @@ extern "C" void gpu_ws_set_manual_view_anchor(int, int) {}
+ extern "C" void gpu_ws_tag_hud_prim(uint32_t, int) {}
+ extern "C" void gpu_ws_tag_screen_mask_quad(uint32_t) {}
+ extern "C" void gpu_ws_tag_reveal_edge_quad(uint32_t, int) {}
++extern "C" void gpu_ws_offset_hud_prim_y(uint32_t, int, int) {}
+ extern "C" void gpu_ws_tag_radial_screen_mask_quad(uint32_t, float) {}
+ extern "C" void gpu_ws_tag_feedback_rect(uint32_t) {}
+ 
+diff --git a/runtime/tests/test_netplay_view_mods.cpp b/runtime/tests/test_netplay_view_mods.cpp
+index b6d3a5e0..82143d6d 100644
+--- a/runtime/tests/test_netplay_view_mods.cpp
++++ b/runtime/tests/test_netplay_view_mods.cpp
+@@ -182,6 +182,7 @@ extern "C" void gpu_ws_set_manual_view_anchor(int, int) {}
+ extern "C" void gpu_ws_tag_hud_prim(uint32_t, int) {}
+ extern "C" void gpu_ws_tag_screen_mask_quad(uint32_t) {}
+ extern "C" void gpu_ws_tag_reveal_edge_quad(uint32_t, int) {}
++extern "C" void gpu_ws_offset_hud_prim_y(uint32_t, int, int) {}
+ extern "C" void gpu_ws_tag_radial_screen_mask_quad(uint32_t, float) {}
+ extern "C" void gpu_ws_tag_feedback_rect(uint32_t) {}
+ 
+diff --git a/runtime/tests/test_pgxp_session.cpp b/runtime/tests/test_pgxp_session.cpp
+index 317eff39..a7bedace 100644
+--- a/runtime/tests/test_pgxp_session.cpp
++++ b/runtime/tests/test_pgxp_session.cpp
+@@ -150,6 +150,7 @@ extern "C" void gpu_ws_set_manual_view_anchor(int, int) {}
+ extern "C" void gpu_ws_tag_hud_prim(uint32_t, int) {}
+ extern "C" void gpu_ws_tag_screen_mask_quad(uint32_t) {}
+ extern "C" void gpu_ws_tag_reveal_edge_quad(uint32_t, int) {}
++extern "C" void gpu_ws_offset_hud_prim_y(uint32_t, int, int) {}
+ extern "C" void gpu_ws_tag_radial_screen_mask_quad(uint32_t, float) {}
+ extern "C" void gpu_ws_tag_feedback_rect(uint32_t) {}
+ /* mod_runtime.cpp's lobby netplay commit reads the negotiated match caps.
+diff --git a/runtime/tests/test_ws_hud_offset_exec.c b/runtime/tests/test_ws_hud_offset_exec.c
+new file mode 100644
+index 00000000..86d3e5f5
+--- /dev/null
++++ b/runtime/tests/test_ws_hud_offset_exec.c
+@@ -0,0 +1,342 @@
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++
++/* Vertical HUD offsets (psx_mod_offset_hud_primitive_y) through the real GP0
++ * handlers: a tagged packet draws at its offset rows, a Gouraud band shrinks
++ * with its whole authored gradient, reveal-edge bands and HUD anchors follow
++ * the new rows, while guest RAM, the command words (which the drawing-time
++ * model and every guard read) and every untagged, stale, rewritten or
++ * refused case stay exactly as before. Works at native 4:3 and native-wide. */
++
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define GPU_EXEC_RECORD_TEXTURED 1
++#include "../src/gpu.c"
++
++#define gr_draw_flat_rect offset_stub_flat_rect
++#define gr_draw_gouraud_triangle offset_stub_gouraud
++#define gr_draw_line offset_stub_line
++#include "gpu_exec_stubs.inc"
++#undef gr_draw_flat_rect
++#undef gr_draw_gouraud_triangle
++#undef gr_draw_line
++
++typedef struct { int x[3], y[3]; uint16_t c[3]; } Tri;
++static Tri tris[8];
++static int tri_count;
++static struct { int calls, x, y, w, h; } last_flat_rect;
++static struct { int calls, x0, y0, x1, y1; } last_line;
++
++void gr_draw_gouraud_triangle(int x0, int y0, uint16_t c0, int x1, int y1,
++                              uint16_t c1, int x2, int y2, uint16_t c2) {
++    assert(tri_count < 8);
++    tris[tri_count++] = (Tri){{x0, x1, x2}, {y0, y1, y2}, {c0, c1, c2}};
++    gpu_exec_record_triangle(x0, y0, x1, y1, x2, y2);
++}
++void gr_draw_flat_rect(int x, int y, int w, int h, uint16_t color) {
++    (void)color;
++    last_flat_rect.calls++;
++    last_flat_rect.x = x; last_flat_rect.y = y;
++    last_flat_rect.w = w; last_flat_rect.h = h;
++}
++void gr_draw_line(int x0, int y0, int x1, int y1, uint16_t color) {
++    (void)color;
++    last_line.calls++;
++    last_line.x0 = x0; last_line.y0 = y0; last_line.x1 = x1; last_line.y1 = y1;
++}
++
++static uint32_t pack_vertex(int x, int y) {
++    return (uint16_t)(int16_t)x | ((uint32_t)(uint16_t)(int16_t)y << 16);
++}
++
++static void apply_test_registers(void) {
++    gp0_cmd_source_addr = 0xFFFFFFFFu;
++    draw_offset_x = 0;
++    draw_offset_y = 0;
++    draw_area_left = 0;
++    draw_area_top = 0;
++    draw_area_right = 1023;
++    draw_area_bottom = 511;
++    hres1 = 1;
++    hres2 = 0;
++    video_mode = 0;
++    display_depth = 0;
++    display_disabled = 0;
++    display_area_x = 0;
++    display_area_y = 0;
++    h_display_x1 = 0x200;
++    h_display_x2 = 0xC00;
++    v_display_y1 = 0x010;
++    v_display_y2 = 0x100;
++    semi_transparency = 2;
++    ws_mode = 0;
++    ws_cfg_num = 4;
++    ws_cfg_den = 3;
++    ws_xnum = 1;
++    ws_xden = 1;
++    ws_full_2d = 0;
++}
++
++static void reset_gpu_state_for_test(void) {
++    memset(test_ram, 0, sizeof(test_ram));
++    gpu_reset_state(0);
++    s_frame_count = 100;
++    apply_test_registers();
++}
++
++static void configure_native_wide_16_9(void) {
++    ws_mode = 2;
++    ws_cfg_num = 16;
++    ws_cfg_den = 9;
++    ws_full_2d = 1;
++}
++
++typedef void (*ExecFn)(void);
++
++/* Place a packet at command address `addr` (as the guest built it) and run
++ * one handler; the command words must still match afterwards. */
++static void exec_packet(uint32_t addr, const uint32_t *words, uint32_t n,
++                        ExecFn fn) {
++    memcpy(&test_ram[addr / 4u], words, n * sizeof(uint32_t));
++    memcpy(gp0_cmd_buf, words, n * sizeof(uint32_t));
++    gp0_cmd_source_addr = addr;
++    gp0_words_needed = (int)n;
++    tri_count = 0;
++    memset(&last_flat_rect, 0, sizeof last_flat_rect);
++    memset(&last_line, 0, sizeof last_line);
++    last_textured_rect.calls = 0;
++    last_scaled_rect.calls = 0;
++    gpu_exec_reset_triangles();
++    fn();
++    assert(memcmp(gp0_cmd_buf, words, n * sizeof(uint32_t)) == 0);
++    assert(memcmp(&test_ram[addr / 4u], words, n * sizeof(uint32_t)) == 0);
++}
++
++/* Rows a textured quad covered: axis-aligned quads go down the rect path. */
++static void drawn_rows(int *lo, int *hi, int *x_lo) {
++    if (last_textured_rect.calls) {
++        *lo = last_textured_rect.y; *hi = last_textured_rect.y + last_textured_rect.h;
++        *x_lo = last_textured_rect.x;
++    } else if (last_scaled_rect.calls) {
++        *lo = last_scaled_rect.y; *hi = last_scaled_rect.y + last_scaled_rect.h;
++        *x_lo = last_scaled_rect.x;
++    } else {
++        assert(gpu_exec_triangles.calls > 0);
++        *lo = gpu_exec_triangles.min_y; *hi = gpu_exec_triangles.max_y;
++        *x_lo = gpu_exec_triangles.min_x;
++    }
++}
++
++#define GLYPH_ADDR 0x00020004u
++#define BAND_ADDR  0x00020104u
++#define RECT_ADDR  0x00020204u
++#define SPRT_ADDR  0x00020304u
++#define LINE_ADDR  0x00020404u
++#define PLINE_ADDR 0x00020504u
++
++/* A text glyph as DBZ draws it: textured quad (0x2E), x 32..44, y 22..31. */
++static void glyph_packet(uint32_t w[9]) {
++    w[0] = 0x2E808080u;
++    w[1] = pack_vertex(32, 22); w[2] = 0x79000010u;
++    w[3] = pack_vertex(44, 22); w[4] = 0x001C001Cu;
++    w[5] = pack_vertex(32, 31); w[6] = 0x00001910u;
++    w[7] = pack_vertex(44, 31); w[8] = 0x0000191Cu;
++}
++
++static void band_packet(uint32_t w[8], int x0, int x1, int y0, int y1) {
++    w[0] = 0x3A404000u; w[1] = pack_vertex(x0, y0);
++    w[2] = 0x00004040u; w[3] = pack_vertex(x1, y0);
++    w[4] = 0x00222200u; w[5] = pack_vertex(x0, y1);
++    w[6] = 0x00002222u; w[7] = pack_vertex(x1, y1);
++}
++
++static void test_translate_glyph(void) {
++    uint32_t w[9];
++    glyph_packet(w);
++    reset_gpu_state_for_test();
++    int lo, hi, xl;
++    exec_packet(GLYPH_ADDR, w, 9, gp0_exec_textured_quad);
++    drawn_rows(&lo, &hi, &xl);
++    const int h = hi - lo;
++    assert(lo == 22 && h >= 9 && h <= 10 && xl == 32);
++
++    /* Native 4:3: the tag applies (it is not a widescreen service). */
++    gpu_ws_offset_hud_prim_y(GLYPH_ADDR - 4u, -16, -16);
++    assert(ws_hud_offset_tags_used);
++    draw_offset_y = 256;                       /* second frame buffer */
++    exec_packet(GLYPH_ADDR, w, 9, gp0_exec_textured_quad);
++    drawn_rows(&lo, &hi, &xl);
++    assert(lo == 256 + 6 && hi - lo == h && xl == 32);
++
++    GpuWsTagStats st;
++    gpu_ws_get_hud_offset_tag_stats(&st);
++    assert(st.tag_calls == 1 && st.tag_rejected == 0 && st.hit == 1);
++
++    /* Expired after two frames. */
++    s_frame_count += 3;
++    exec_packet(GLYPH_ADDR, w, 9, gp0_exec_textured_quad);
++    drawn_rows(&lo, &hi, &xl);
++    assert(lo == 256 + 22);
++    gpu_ws_get_hud_offset_tag_stats(&st);
++    assert(st.stale == 1);
++
++    /* The guest rewrites the packet after tagging: drawn untouched. */
++    gpu_ws_offset_hud_prim_y(GLYPH_ADDR - 4u, -16, -16);
++    w[2] ^= 0x1u;
++    exec_packet(GLYPH_ADDR, w, 9, gp0_exec_textured_quad);
++    drawn_rows(&lo, &hi, &xl);
++    assert(lo == 256 + 22);
++    gpu_ws_get_hud_offset_tag_stats(&st);
++    assert(st.guard_mismatch == 1);
++    w[2] ^= 0x1u;
++
++    /* Another packet at another address is unaffected. */
++    exec_packet(GLYPH_ADDR + 0x40u, w, 9, gp0_exec_textured_quad);
++    drawn_rows(&lo, &hi, &xl);
++    assert(lo == 256 + 22);
++}
++
++static void check_band_colours(int y_top, int y_bottom) {
++    const uint16_t ct[2] = { rgb888_to_rgb555(0x404000u), rgb888_to_rgb555(0x004040u) };
++    const uint16_t cb[2] = { rgb888_to_rgb555(0x222200u), rgb888_to_rgb555(0x002222u) };
++    for (int k = 0; k < tri_count; k++)
++        for (int v = 0; v < 3; v++) {
++            assert(tris[k].y[v] == y_top || tris[k].y[v] == y_bottom);
++            const int right = tris[k].x[v] > 0;
++            if (tris[k].x[v] < 0 || tris[k].x[v] > 512) continue;   /* reveal band */
++            assert(tris[k].c[v] == (tris[k].y[v] == y_top ? ct[right] : cb[right]));
++        }
++}
++
++static void test_shrink_band(int W, int M) {
++    uint32_t w[8];
++    band_packet(w, 0, 512, 0, 56);
++    reset_gpu_state_for_test();
++    exec_packet(BAND_ADDR, w, 8, gp0_exec_shaded_quad);
++    assert(tri_count == 2);
++    check_band_colours(0, 56);
++
++    /* Bottom edge up by 16: same four colours, rows 0..40. */
++    gpu_ws_offset_hud_prim_y(BAND_ADDR - 4u, 0, -16);
++    exec_packet(BAND_ADDR, w, 8, gp0_exec_shaded_quad);
++    assert(tri_count == 2);
++    check_band_colours(0, 40);
++
++    /* Native-wide with the 0008 reveal-edge tag: the bands follow. */
++    band_packet(w, 0, W, 0, 56);
++    reset_gpu_state_for_test();
++    configure_native_wide_16_9();
++    memcpy(&test_ram[BAND_ADDR / 4u], w, sizeof w);
++    gpu_ws_tag_reveal_edge_quad(BAND_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    gpu_ws_offset_hud_prim_y(BAND_ADDR - 4u, 0, -16);
++    exec_packet(BAND_ADDR, w, 8, gp0_exec_shaded_quad);
++    assert(tri_count == 6);
++    assert(gpu_exec_triangles.min_x == -M && gpu_exec_triangles.max_x == W + M);
++    assert(gpu_exec_triangles.min_y == 0 && gpu_exec_triangles.max_y == 40);
++
++    /* A collapsing height and a slanted quad are refused at tag time. */
++    reset_gpu_state_for_test();
++    band_packet(w, 0, 512, 0, 56);
++    memcpy(&test_ram[BAND_ADDR / 4u], w, sizeof w);
++    gpu_ws_offset_hud_prim_y(BAND_ADDR - 4u, 0, -56);
++    w[5] = pack_vertex(0, 50);
++    memcpy(&test_ram[BAND_ADDR / 4u + 8u], w, sizeof w);
++    gpu_ws_offset_hud_prim_y(BAND_ADDR + 32u - 4u, 0, -16);
++    GpuWsTagStats st;
++    gpu_ws_get_hud_offset_tag_stats(&st);
++    assert(st.tag_rejected == 2 && !ws_hud_offset_tags_used);
++}
++
++static void test_anchor_and_offset(int W, int M) {
++    uint32_t w[9];
++    glyph_packet(w);
++    reset_gpu_state_for_test();
++    configure_native_wide_16_9();
++    memcpy(&test_ram[GLYPH_ADDR / 4u], w, sizeof w);
++    gpu_ws_tag_hud_prim(GLYPH_ADDR - 4u, -1);
++    gpu_ws_offset_hud_prim_y(GLYPH_ADDR - 4u, -16, -16);
++    exec_packet(GLYPH_ADDR, w, 9, gp0_exec_textured_quad);
++    int lo, hi, xl;
++    drawn_rows(&lo, &hi, &xl);
++    assert(lo == 6 && hi - lo >= 9 && hi - lo <= 10);
++    assert(xl < 32);                             /* moved to the left edge too */
++    (void)W; (void)M;
++}
++
++static void test_rects_lines(void) {
++    reset_gpu_state_for_test();
++    /* Flat variable rectangle: translate, then resize. */
++    uint32_t r[3] = { 0x60202020u, pack_vertex(10, 20), 0x00300040u };
++    exec_packet(RECT_ADDR, r, 3, gp0_exec_mono_rect);
++    assert(last_flat_rect.calls == 1 && last_flat_rect.y == 20 && last_flat_rect.h == 0x30);
++    gpu_ws_offset_hud_prim_y(RECT_ADDR - 4u, -8, -8);
++    exec_packet(RECT_ADDR, r, 3, gp0_exec_mono_rect);
++    assert(last_flat_rect.y == 12 && last_flat_rect.h == 0x30);
++    gpu_ws_offset_hud_prim_y(RECT_ADDR - 4u, 0, -16);
++    exec_packet(RECT_ADDR, r, 3, gp0_exec_mono_rect);
++    assert(last_flat_rect.y == 20 && last_flat_rect.h == 0x20);
++
++    /* 16x16 textured sprite: translation only; a resize is refused. */
++    uint32_t s[3] = { 0x7C808080u, pack_vertex(100, 50), 0x79001010u };
++    memcpy(&test_ram[SPRT_ADDR / 4u], s, sizeof s);
++    gpu_ws_offset_hud_prim_y(SPRT_ADDR - 4u, -10, -10);
++    exec_packet(SPRT_ADDR, s, 3, gp0_exec_textured_16x16);
++    assert(last_textured_rect.calls == 1 && last_textured_rect.y == 40);
++    GpuWsTagStats before, after;
++    gpu_ws_get_hud_offset_tag_stats(&before);
++    s[1] = pack_vertex(100, 60);
++    memcpy(&test_ram[SPRT_ADDR / 4u], s, sizeof s);
++    gpu_ws_offset_hud_prim_y(SPRT_ADDR - 4u, 0, -4);
++    gpu_ws_get_hud_offset_tag_stats(&after);
++    assert(after.tag_rejected == before.tag_rejected + 1);
++
++    /* Line: translated; polyline refused; out-of-range offset refused. */
++    uint32_t l[3] = { 0x40FFFFFFu, pack_vertex(5, 30), pack_vertex(50, 35) };
++    memcpy(&test_ram[LINE_ADDR / 4u], l, sizeof l);
++    gpu_ws_offset_hud_prim_y(LINE_ADDR - 4u, -5, -5);
++    exec_packet(LINE_ADDR, l, 3, gp0_exec_mono_line);
++    assert(last_line.calls == 1 && last_line.y0 == 25 && last_line.y1 == 30);
++    uint32_t pl[4] = { 0x48FFFFFFu, pack_vertex(5, 30), pack_vertex(50, 35), 0x55555555u };
++    memcpy(&test_ram[PLINE_ADDR / 4u], pl, sizeof pl);
++    gpu_ws_get_hud_offset_tag_stats(&before);
++    gpu_ws_offset_hud_prim_y(PLINE_ADDR - 4u, -5, -5);
++    gpu_ws_offset_hud_prim_y(LINE_ADDR - 4u, -600, -600);
++    gpu_ws_offset_hud_prim_y(LINE_ADDR - 2u, -5, -5);
++    gpu_ws_get_hud_offset_tag_stats(&after);
++    assert(after.tag_rejected == before.tag_rejected + 3);
++}
++
++static void test_reset_clears(void) {
++    uint32_t w[9];
++    glyph_packet(w);
++    reset_gpu_state_for_test();
++    memcpy(&test_ram[GLYPH_ADDR / 4u], w, sizeof w);
++    gpu_ws_offset_hud_prim_y(GLYPH_ADDR - 4u, -16, -16);
++    assert(ws_hud_offset_tags_used);
++    gpu_reset_state(0);
++    apply_test_registers();
++    assert(!ws_hud_offset_tags_used);
++    exec_packet(GLYPH_ADDR, w, 9, gp0_exec_textured_quad);
++    int lo, hi, xl;
++    drawn_rows(&lo, &hi, &xl);
++    assert(lo == 22);
++}
++
++int main(void) {
++    reset_gpu_state_for_test();
++    configure_native_wide_16_9();
++    assert(ws_native_wide_active());
++    const int W = (int)ws_disp_w(), M = (int)draw_area_wide_x_margin();
++    assert(W > 0 && M > 0);
++    test_translate_glyph();
++    test_shrink_band(W, M);
++    test_anchor_and_offset(W, M);
++    test_rects_lines();
++    test_reset_clears();
++    printf("ws_hud_offset_exec_test: PASS (display %d, reveal %d)\n", W, M);
++    return 0;
++}

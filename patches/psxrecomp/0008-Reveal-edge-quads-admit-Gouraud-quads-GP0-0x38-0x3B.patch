@@ -1,0 +1,481 @@
+From 10903887f29e8dd8437826cef0ac7935249cdf1d Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 08/11] Reveal-edge quads: admit Gouraud quads (GP0 0x38-0x3B)
+
+A title-tagged axis-aligned Gouraud quad whose outer vertical boundary
+reaches the canonical display edge now grows into the native-wide reveal,
+like flat and one-texel textured quads. Each band is drawn outside the
+authored quad only, in its OT position and blend, and holds the colours
+of the boundary it continues (top and bottom of that column), so the
+authored gradient is untouched, nothing is extrapolated and the seam
+matches. Band triangles clear every per-triangle override (sub-pixel,
+perspective, PGXP depth, wide recovery). Inert at 4:3, in squash mode and
+for untagged packets; explicit HUD anchors still win.
+
+Tests: packet admission and band colours (ws_reveal_edge_test), and the
+real GP0 handler (ws_reveal_edge_exec_test): bands and colours on both
+sides, one side, inner boundary, 4:3 refusal, packet guard, anchor
+precedence, slanted quads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/ADAPTIVE_SCREEN_MASKS.md            |  20 ++--
+ runtime/include/mod_plugins.h            |  26 ++---
+ runtime/include/ws_reveal_edge.h         |  28 ++++-
+ runtime/src/gpu.c                        |  55 +++++++++-
+ runtime/tests/test_ws_reveal_edge.c      |  48 ++++++++-
+ runtime/tests/test_ws_reveal_edge_exec.c | 128 ++++++++++++++++++++++-
+ 6 files changed, 274 insertions(+), 31 deletions(-)
+
+diff --git a/docs/ADAPTIVE_SCREEN_MASKS.md b/docs/ADAPTIVE_SCREEN_MASKS.md
+index 656d98bb..863f54c1 100644
+--- a/docs/ADAPTIVE_SCREEN_MASKS.md
++++ b/docs/ADAPTIVE_SCREEN_MASKS.md
+@@ -10,7 +10,7 @@ The public functions in `runtime/include/mod_plugins.h` are:
+ | API | Contract |
+ | --- | --- |
+ | `psx_mod_tag_screen_mask_quad(prim)` | Extend a flat quad's full-width top/bottom panel or existing vertical side band into the visible reveal. |
+-| `psx_mod_tag_reveal_edge_quad(prim, edges)` | Grow an owned axis-aligned flat quad, or a textured quad whose four UVs name one texel, from a left/right boundary that already reaches the canonical edge to the visible reveal edge. |
++| `psx_mod_tag_reveal_edge_quad(prim, edges)` | Grow an owned axis-aligned flat quad, a textured quad whose four UVs name one texel, or a Gouraud quad, from a left/right boundary that already reaches the canonical edge to the visible reveal edge. |
+ | `psx_mod_tag_radial_screen_mask_quad(prim, scale)` | Scale an owned flat/Gouraud quad about the display centre; tag every piece of the transition. |
+ | `psx_mod_anchor_hud_primitive(prim, anchor)` | Translate left/right HUD by the visible side margin, or preserve centered text with `anchor == 0`. |
+ | `psx_mod_widescreen_view_x_margin()` | Return the configured visible per-side reveal, excluding culling safety guards. |
+@@ -42,14 +42,20 @@ Only a requested side whose boundary lies on or beyond the canonical edge
+ its artwork. The band is drawn when the packet executes, keeping its
+ ordering-table position, colour, modulation, CLUT, texture page, texture
+ window and blend, and never overlaps the quad, so translucent tints do not
+-blend twice. Accepted packets are GP0 0x28-0x2B (5 words) and 0x2C-0x2F
+-(9 words) with four identical UVs; full-frame quads keep the renderer's
+-single full-screen expansion. An explicit HUD anchor on the same packet wins.
++blend twice. Accepted packets are GP0 0x28-0x2B (5 words), 0x2C-0x2F
++(9 words) with four identical UVs, and Gouraud quads 0x38-0x3B (8 words).
++A Gouraud band holds the colours of the boundary it continues (that
++column's top and bottom colour, constant across the band), so the authored
++gradient stays as it is and nothing is extrapolated; band triangles carry
++no sub-pixel, perspective or depth override. Full-frame quads keep the
++renderer's single full-screen expansion. An explicit HUD anchor on the same
++packet wins.
+ A tagged quad bypasses automatic UI layout even when no band is drawn; the
+ tags only act in native-wide mode, never in squash mode, where automatic UI
+-grouping runs. Tests: `ws_reveal_edge_test` (geometry, admission, tag
+-storage) and `ws_reveal_edge_exec_test` (real GP0 handlers, guard, expiry,
+-4:3, reset and state load, render-pass checkpoints, squash mode).
++grouping runs. Tests: `ws_reveal_edge_test` (geometry, admission, Gouraud
++band colours, tag storage) and `ws_reveal_edge_exec_test` (real GP0
++handlers incl. Gouraud bands, guard, expiry, 4:3, reset and state load,
++render-pass checkpoints, squash mode).
+ 
+ Radial scale must be finite and between 1 and 64. Derive it from the
+ producer's authored geometry and pixel aspect; scale both feathered and
+diff --git a/runtime/include/mod_plugins.h b/runtime/include/mod_plugins.h
+index c8e07198..3b1f7ef1 100644
+--- a/runtime/include/mod_plugins.h
++++ b/runtime/include/mod_plugins.h
+@@ -453,18 +453,20 @@ void psx_mod_set_gte_sxy_tracking(int enabled);
+ void psx_mod_tag_screen_mask_quad(uint32_t primitive);
+ void psx_mod_tag_radial_screen_mask_quad(uint32_t primitive, float scale);
+ /* Frame pieces identified by their title's producer, P_TAG addresses: an
+- * axis-aligned flat quad (GP0 0x28-0x2B) or a textured quad (0x2C-0x2F)
+- * whose four UVs name one texel, such as a menu bar, divider line or tint
+- * panel. A requested outer vertical boundary that lies on or beyond the
+- * canonical display edge grows to the visible native-wide edge; interior
+- * boundaries stay put. Only the part outside the quad is drawn, right where
+- * the packet executes, with its colour, CLUT, texture page and blend, so a
+- * translucent piece never blends twice. Word guarded, expires after two
+- * frames, cleared on reset/load, inert at native 4:3 and in squash mode.
+- * edges is PSX_MOD_REVEAL_EDGE_LEFT, PSX_MOD_REVEAL_EDGE_RIGHT or both
+- * OR-ed together. A tagged quad bypasses automatic UI layout even when no
+- * band is drawn; an explicit HUD anchor on the same packet takes precedence
+- * over the tag. */
++ * axis-aligned flat quad (GP0 0x28-0x2B), a textured quad (0x2C-0x2F)
++ * whose four UVs name one texel, or a Gouraud quad (0x38-0x3B), such as a
++ * menu bar, divider line, tint panel or gradient band (a Gouraud band
++ * holds the colours of the boundary it continues). A requested outer
++ * vertical boundary that lies on or beyond the canonical display edge grows
++ * to the visible native-wide edge; interior boundaries stay put. Only the
++ * part outside the quad is drawn, right where the packet executes, with its
++ * colour, CLUT, texture page and blend, so a translucent piece never blends
++ * twice. Word guarded, expires after two frames, cleared on reset/load,
++ * inert at native 4:3 and in squash mode. edges is
++ * PSX_MOD_REVEAL_EDGE_LEFT, PSX_MOD_REVEAL_EDGE_RIGHT or both OR-ed
++ * together. A tagged quad bypasses automatic UI layout even when no band is
++ * drawn; an explicit HUD anchor on the same packet takes precedence over the
++ * tag. */
+ enum {
+     PSX_MOD_REVEAL_EDGE_LEFT = 1,
+     PSX_MOD_REVEAL_EDGE_RIGHT = 2
+diff --git a/runtime/include/ws_reveal_edge.h b/runtime/include/ws_reveal_edge.h
+index cd711a57..b1a0298d 100644
+--- a/runtime/include/ws_reveal_edge.h
++++ b/runtime/include/ws_reveal_edge.h
+@@ -30,14 +30,17 @@ static inline int ws_reveal_edge_from_anchor(int anchor) {
+     return WS_REVEAL_EDGE_BOTH;
+ }
+ 
+-/* Admissible packets: a flat quad (GP0 0x28-0x2B, 5 words) or a textured
++/* Admissible packets: a flat quad (GP0 0x28-0x2B, 5 words), a textured
+  * quad (0x2C-0x2F, 9 words) whose four texture coordinates name one texel,
+- * so an extension of any width samples exactly the authored colour. */
++ * so an extension of any width samples exactly the authored colour, or a
++ * Gouraud quad (0x38-0x3B, 8 words), whose extension holds the colours of
++ * the boundary it continues (ws_reveal_edge_band_colors). */
+ static inline int ws_reveal_edge_packet_ok(const uint32_t *words,
+                                            uint32_t count) {
+     if (!words) return 0;
+     const uint32_t op = (words[0] >> 24) & 0xFCu;
+     if (op == 0x28u) return count == 5u;
++    if (op == 0x38u) return count == 8u;
+     if (op != 0x2Cu || count != 9u) return 0;
+     const uint32_t uv = words[2] & 0xFFFFu;
+     return (words[4] & 0xFFFFu) == uv && (words[6] & 0xFFFFu) == uv &&
+@@ -70,4 +73,25 @@ static inline int ws_reveal_edge_bands(const int32_t x[4], const int32_t y[4],
+                                           bottom - top};
+     return count;
+ }
++
++/* Gouraud quad bands: the colours (24-bit GP0 colour words c[0..3], vertex
++ * order of the packet) at the top and bottom of the outer boundary a band
++ * continues. A band left of the quad takes the left column, otherwise the
++ * right one, so the extension holds that edge's vertical gradient constant
++ * across the reveal: the authored quad keeps its own horizontal gradient,
++ * nothing is extrapolated past the authored colours, and the seam with the
++ * quad matches. Requires the axis-aligned layout ws_reveal_edge_bands
++ * accepted (x0 == x2, x1 == x3, y0 == y1, y2 == y3). */
++static inline void ws_reveal_edge_band_colors(const int32_t x[4],
++                                              const int32_t y[4],
++                                              const uint32_t c[4],
++                                              const WsScreenMaskBand *band,
++                                              uint32_t *top, uint32_t *bottom) {
++    const int left_col = x[0] < x[1] ? 0 : 1;
++    const int top_row = y[0] < y[2] ? 0 : 2;
++    const int32_t left = x[left_col];
++    const int col = band->x < left ? left_col : 1 - left_col;
++    *top = c[col + top_row] & 0xFFFFFFu;
++    *bottom = c[col + (2 - top_row)] & 0xFFFFFFu;
++}
+ #endif
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index 3e338042..deb05eeb 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -5715,6 +5715,29 @@ int  gpu_get_shaded_quad_capture(const GpuSqCapEntry** out) {
+ }
+ 
+ /* Execute shaded quad (GP0 0x38-0x3B) */
++/* A synthetic screen-space rectangle with a vertical colour gradient (top
++ * row ctop, bottom row cbot), drawn as two Gouraud triangles. It carries no
++ * packet vertices, so every per-triangle override (sub-pixel position,
++ * perspective, PGXP depth, wide recovery) is cleared first, exactly as for
++ * an unprojected 2D triangle. Used by reveal-edge bands of Gouraud quads. */
++static void draw_plain_gouraud_rect(int32_t x, int32_t y, int32_t w, int32_t h,
++                                    uint16_t ctop, uint16_t cbot) {
++    if (w <= 0 || h <= 0) return;
++    const int32_t x1 = x + w, y1 = y + h;
++    for (int t = 0; t < 2; t++) {
++        if (gr_backend() == GR_BACKEND_OPENGL)
++            gl_renderer_note_wide_triangle_recovery(0);
++        gr_set_perspective_triangle(0, 0.0f, 0.0f, 0.0f);
++        if (gl_renderer_pgxp_render_wanted())
++            gr_set_depth_triangle(0, 0.0f, 0.0f, 0.0f);
++        gr_set_precise_triangle(0, 0,0, 0,0, 0,0);
++        if (t == 0)
++            gr_draw_gouraud_triangle(x, y, ctop, x1, y, ctop, x, y1, cbot);
++        else
++            gr_draw_gouraud_triangle(x, y1, cbot, x1, y, ctop, x1, y1, cbot);
++    }
++}
++
+ static void gp0_exec_shaded_quad(void) {
+     int semi_trans = (gp0_cmd_buf[0] >> 25) & 1;
+     int32_t vx[4], vy[4];
+@@ -5728,11 +5751,37 @@ static void gp0_exec_shaded_quad(void) {
+     int rej_b = gpu_triangle_rejected(vx, vy, 2, 1, 3);
+     if (rej_a && rej_b) return;
+     int radial_mask=ws_nw_radial_mask_transform(vx,vy);
++    const int reveal_edges = radial_mask ? 0 : ws_nw_reveal_edges(8u);
++    /* Reveal edges: only the part outside the authored quad, in its own OT
++     * position and blend, holding the colours of the boundary it continues;
++     * canonical VRAM clips it away. */
++    if (reveal_edges) {
++        WsScreenMaskBand bands[2];
++        int count = ws_reveal_edge_bands(vx, vy, ws_disp_w(), ws_disp_h(),
++                                         draw_area_wide_x_margin(),
++                                         reveal_edges, bands);
++        if (count) {
++            const uint32_t raw[4] = { gp0_cmd_buf[0], gp0_cmd_buf[2],
++                                      gp0_cmd_buf[4], gp0_cmd_buf[6] };
++            gr_set_semi_transparency(semi_trans, (int)semi_transparency);
++            for (int i = 0; i < count; i++) {
++                uint32_t top, bottom;
++                ws_reveal_edge_band_colors(vx, vy, raw, &bands[i], &top, &bottom);
++                draw_plain_gouraud_rect(bands[i].x + draw_offset_x,
++                                        bands[i].y + draw_offset_y,
++                                        bands[i].w, bands[i].h,
++                                        rgb888_to_rgb555(top),
++                                        rgb888_to_rgb555(bottom));
++            }
++        }
++    }
+     if (!radial_mask) {
+         ws_screen_transform_quad(vx);
+-        ws_auto_ui_transform_quad(vx, vy);
+-        ws_nw_backdrop_stretch_quad(vx, vy);
+-        ws_nw_hud_shift_vertices(vx, 4);
++        if (!reveal_edges) {
++            ws_auto_ui_transform_quad(vx, vy);
++            ws_nw_backdrop_stretch_quad(vx, vy);
++            ws_nw_hud_shift_vertices(vx, 4);
++        }
+     }
+     for (int i = 0; i < 4; i++) {
+         vx[i] += draw_offset_x;
+diff --git a/runtime/tests/test_ws_reveal_edge.c b/runtime/tests/test_ws_reveal_edge.c
+index b265e5cf..3d6e6973 100644
+--- a/runtime/tests/test_ws_reveal_edge.c
++++ b/runtime/tests/test_ws_reveal_edge.c
+@@ -104,8 +104,16 @@ static void test_packets(void) {
+         ft4[i] ^= 1u;
+     }
+     assert(!ws_reveal_edge_packet_ok(ft4, 8));
+-    /* Other primitives: triangles, Gouraud, sprites, lines. */
+-    const uint32_t ops[] = {0x20, 0x24, 0x30, 0x38, 0x3C, 0x40, 0x60, 0x64};
++    /* Gouraud quad, opaque and translucent: exactly 8 words. */
++    uint32_t g4[12] = {0x38004040u};
++    assert(ws_reveal_edge_packet_ok(g4, 8));
++    g4[0] = 0x3A004040u;
++    assert(ws_reveal_edge_packet_ok(g4, 8));
++    for (uint32_t n = 1; n <= 12; n++)
++        if (n != 8u) assert(!ws_reveal_edge_packet_ok(g4, n));
++    /* Other primitives: triangles, Gouraud triangles and textured quads,
++     * sprites, lines. */
++    const uint32_t ops[] = {0x20, 0x24, 0x30, 0x34, 0x3C, 0x40, 0x60, 0x64};
+     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+         uint32_t w[12] = {ops[i] << 24};
+         for (uint32_t n = 1; n <= 12; n++) assert(!ws_reveal_edge_packet_ok(w, n));
+@@ -113,6 +121,41 @@ static void test_packets(void) {
+     assert(!ws_reveal_edge_packet_ok(NULL, 5));
+ }
+ 
++/* A Gouraud band holds the colours of the outer boundary it continues: the
++ * left column for a band left of the quad, the right one otherwise, top and
++ * bottom kept apart, in any vertex order the axis-aligned test accepts. */
++static void test_band_colors(void) {
++    const uint32_t c[4] = {0x3A004040u, 0xFF404000u, 0x00002222u, 0x12222200u};
++    const WsScreenMaskBand lb = {-85, 0, 85, 56}, rb = {512, 0, 85, 56};
++    uint32_t top = 0, bottom = 0;
++
++    int32_t x[4] = {0, 512, 0, 512}, y[4] = {0, 0, 56, 56};
++    ws_reveal_edge_band_colors(x, y, c, &lb, &top, &bottom);
++    assert(top == 0x004040u && bottom == 0x002222u);   /* command bits masked */
++    ws_reveal_edge_band_colors(x, y, c, &rb, &top, &bottom);
++    assert(top == 0x404000u && bottom == 0x222200u);
++
++    /* Mirrored horizontally: vertices 1/3 form the left column. */
++    int32_t mx[4] = {512, 0, 512, 0};
++    ws_reveal_edge_band_colors(mx, y, c, &lb, &top, &bottom);
++    assert(top == 0x404000u && bottom == 0x222200u);
++    ws_reveal_edge_band_colors(mx, y, c, &rb, &top, &bottom);
++    assert(top == 0x004040u && bottom == 0x002222u);
++
++    /* Flipped vertically: vertices 2/3 form the top row. */
++    int32_t fy[4] = {56, 56, 0, 0};
++    ws_reveal_edge_band_colors(x, fy, c, &lb, &top, &bottom);
++    assert(top == 0x002222u && bottom == 0x004040u);
++
++    /* The bands the geometry returns pick their own sides. */
++    WsScreenMaskBand b[2];
++    assert(ws_reveal_edge_bands(x, y, 512, 240, 85, WS_REVEAL_EDGE_BOTH, b) == 2);
++    ws_reveal_edge_band_colors(x, y, c, &b[0], &top, &bottom);
++    assert(top == 0x004040u);
++    ws_reveal_edge_band_colors(x, y, c, &b[1], &top, &bottom);
++    assert(top == 0x404000u);
++}
++
+ static void test_tag_storage(void) {
+     /* The side set survives the clamped anchor field of the tag table. */
+     for (int e = WS_REVEAL_EDGE_LEFT; e <= WS_REVEAL_EDGE_BOTH; e++)
+@@ -146,6 +189,7 @@ static void test_tag_storage(void) {
+ int main(void) {
+     test_geometry();
+     test_packets();
++    test_band_colors();
+     test_tag_storage();
+     puts("ws_reveal_edge_test: PASS");
+     return 0;
+diff --git a/runtime/tests/test_ws_reveal_edge_exec.c b/runtime/tests/test_ws_reveal_edge_exec.c
+index 47a10f50..33f38728 100644
+--- a/runtime/tests/test_ws_reveal_edge_exec.c
++++ b/runtime/tests/test_ws_reveal_edge_exec.c
+@@ -2,9 +2,10 @@
+ #undef NDEBUG
+ #endif
+ 
+-/* Reveal-edge quads through the real GP0 handlers: tagged flat and one-texel
+- * textured quads add bands only outside the authored quad, with the quad's
+- * blend, CLUT, texture page and texel, while the original draw, guest RAM and
++/* Reveal-edge quads through the real GP0 handlers: tagged flat, one-texel
++ * textured and Gouraud quads add bands only outside the authored quad, with
++ * the quad's blend, CLUT, texture page and texel (Gouraud: the colours of the
++ * boundary each band continues), while the original draw, guest RAM and
+  * every untagged or invalid case stay exactly as before. */
+ 
+ #include <assert.h>
+@@ -19,7 +20,9 @@
+ #define gr_draw_textured_rect_scaled reveal_stub_scaled_rect
+ #define gr_set_semi_transparency reveal_stub_semi
+ #define gr_set_color_modulation reveal_stub_modulation
++#define gr_draw_gouraud_triangle reveal_stub_gouraud
+ #include "gpu_exec_stubs.inc"
++#undef gr_draw_gouraud_triangle
+ #undef gr_draw_flat_rect
+ #undef gr_draw_textured_rect_scaled
+ #undef gr_set_semi_transparency
+@@ -45,6 +48,16 @@ void gr_draw_textured_rect_scaled(int x, int y, int w, int h, int u0, int v0,
+                                           clut_y, texpage, cur_semi, cur_mode, 0};
+ }
+ 
++typedef struct { int x[3], y[3]; uint16_t c[3]; int semi, mode, precise; } Tri;
++static Tri tris[8];
++static int tri_count;
++void gr_draw_gouraud_triangle(int x0, int y0, uint16_t c0, int x1, int y1,
++                              uint16_t c1, int x2, int y2, uint16_t c2) {
++    assert(tri_count < 8);
++    tris[tri_count++] = (Tri){{x0, x1, x2}, {y0, y1, y2}, {c0, c1, c2},
++                              cur_semi, cur_mode, fixture_precise_triangle.enabled};
++}
++
+ static uint32_t pack_vertex(int x, int y) {
+     return (uint16_t)(int16_t)x | ((uint32_t)(uint16_t)(int16_t)y << 16);
+ }
+@@ -98,9 +111,11 @@ static void exec_packet(uint32_t addr, const uint32_t *words, uint32_t n) {
+     memcpy(gp0_cmd_buf, words, n * sizeof(uint32_t));
+     gp0_cmd_source_addr = addr;
+     gp0_words_needed = (int)n;
+-    flat_count = scaled_count = 0;
++    flat_count = scaled_count = tri_count = 0;
+     gpu_exec_reset_triangles();
+-    if (((words[0] >> 24) & 0xFCu) == 0x28u) gp0_exec_mono_quad();
++    const uint32_t op = (words[0] >> 24) & 0xFCu;
++    if (op == 0x28u) gp0_exec_mono_quad();
++    else if (op == 0x38u) gp0_exec_shaded_quad();
+     else gp0_exec_textured_quad();
+ }
+ 
+@@ -187,6 +202,108 @@ static void test_one_texel_bar(int W, int M) {
+     assert(scaled_rects[1].x == 40);
+ }
+ 
++/* A translucent Gouraud band across the top of the frame (a HUD backdrop
++ * gradient): one colour on the left, another on the right, darker at the
++ * bottom. */
++#define G4_ADDR 0x00010304u
++static void band_packet(uint32_t w[8], int x0, int x1, int y0, int y1) {
++    w[0] = 0x3A404000u; w[1] = pack_vertex(x0, y0);
++    w[2] = 0x00004040u; w[3] = pack_vertex(x1, y0);
++    w[4] = 0x00222200u; w[5] = pack_vertex(x0, y1);
++    w[6] = 0x00002222u; w[7] = pack_vertex(x1, y1);
++}
++
++/* The two triangles of band i cover [x, x+w) x [y, y+h) with top colour ct
++ * on the top row and bottom colour cb on the bottom row. */
++static void check_band(const Tri *t, int x, int y, int w, int h,
++                       uint16_t ct, uint16_t cb) {
++    for (int k = 0; k < 2; k++) {
++        assert(t[k].semi == 1 && t[k].mode == 2 && t[k].precise == 0);
++        for (int v = 0; v < 3; v++) {
++            assert(t[k].x[v] == x || t[k].x[v] == x + w);
++            assert(t[k].y[v] == y || t[k].y[v] == y + h);
++            assert(t[k].c[v] == (t[k].y[v] == y ? ct : cb));
++        }
++    }
++}
++
++static void test_gouraud_band(int W, int M) {
++    uint32_t w[8];
++    band_packet(w, 0, W, 0, 56);
++    reset_gpu_state_for_test();
++    configure_native_wide_16_9();
++    draw_offset_y = 8;
++    exec_packet(G4_ADDR, w, 8);                         /* untagged reference */
++    assert(tri_count == 2);
++    Tri original[2];
++    memcpy(original, tris, sizeof original);
++
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    assert(ws_reveal_edge_tags_used);
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 6);
++    /* GP0 colours are 0xBBGGRR: c0 0x404000 / c2 0x222200 on the left,
++     * c1 0x004040 / c3 0x002222 on the right. */
++    const uint16_t cyan = rgb888_to_rgb555(0x404000u), cyan_b = rgb888_to_rgb555(0x222200u);
++    const uint16_t yel = rgb888_to_rgb555(0x004040u), yel_b = rgb888_to_rgb555(0x002222u);
++    /* Bands first (left holds the left column, right the right one), then
++     * the untouched original with its own gradient. */
++    check_band(&tris[0], -M, 8, M, 56, cyan, cyan_b);
++    check_band(&tris[2], W, 8, M, 56, yel, yel_b);
++    assert(memcmp(&tris[4], original, sizeof original) == 0);
++    uint32_t ram[8];
++    memcpy(ram, &test_ram[G4_ADDR / 4u], sizeof ram);
++    assert(memcmp(ram, w, sizeof ram) == 0);            /* guest packet unchanged */
++
++    /* One side only. */
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_RIGHT);
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 4);
++    check_band(&tris[0], W, 8, M, 56, yel, yel_b);
++
++    /* Inner boundary: a half-width gradient grows only at the display edge. */
++    band_packet(w, W / 2, W, 0, 56);
++    memcpy(&test_ram[G4_ADDR / 4u], w, sizeof w);
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 4);
++    check_band(&tris[0], W, 8, M, 56, yel, yel_b);
++
++    /* Native 4:3: the tag is refused and the quad draws as before. */
++    band_packet(w, 0, W, 0, 56);
++    reset_gpu_state_for_test();
++    memcpy(&test_ram[G4_ADDR / 4u], w, sizeof w);
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    assert(!ws_reveal_edge_tags_used);
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 2);
++
++    /* The packet changes after tagging: the guard drops the tag. */
++    configure_native_wide_16_9();
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    w[6] ^= 0x10u;
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 2);
++    w[6] ^= 0x10u;
++
++    /* An explicit HUD anchor on the same packet wins: no bands. */
++    memcpy(&test_ram[G4_ADDR / 4u], w, sizeof w);
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    gpu_ws_tag_hud_prim(G4_ADDR - 4u, 1);
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 2);
++
++    /* A slanted (projected) Gouraud quad never grows. */
++    reset_gpu_state_for_test();
++    configure_native_wide_16_9();
++    band_packet(w, 0, W, 0, 56);
++    w[5] = pack_vertex(-10, 56);
++    memcpy(&test_ram[G4_ADDR / 4u], w, sizeof w);
++    gpu_ws_tag_reveal_edge_quad(G4_ADDR - 4u, WS_REVEAL_EDGE_BOTH);
++    exec_packet(G4_ADDR, w, 8);
++    assert(tri_count == 2);
++}
++
+ static void test_rejections(int W) {
+     uint32_t w[9], t[5];
+     bar_packet(w, -20, W + 20, -20, 42, 24);
+@@ -383,6 +500,7 @@ int main(void) {
+     assert(W > 0 && M > 24);
+     test_translucent_tint(W, M);
+     test_one_texel_bar(W, M);
++    test_gouraud_band(W, M);
+     test_rejections(W);
+     test_reset_and_savestate(W);
+     test_render_pass_checkpoint(W);

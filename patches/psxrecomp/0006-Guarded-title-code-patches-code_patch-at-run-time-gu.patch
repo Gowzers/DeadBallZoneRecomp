@@ -1,0 +1,917 @@
+From 30737c807109896d1f447b3c12804824df747626 Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 06/11] Guarded title code patches: [[code_patch]] at run time,
+ guarded_words for AOT
+
+Titles can declare word patches for code that reaches RAM at run time (an
+overlay, an image the boot loader unpacks), where a main_exe mod patch cannot
+reach. game.toml [[code_patch]] names an id, enabled, a trigger PC and
+{address, expected, replace} words. When the guest dispatches to the trigger
+(dirty_ram_dispatch_inner, before overlay dispatch), every word is checked:
+all original -> written through the host store path; all replaced -> no-op;
+anything else -> nothing written, one stderr line. PSX_CODE_PATCHES=0
+registers none; the debug server's code_patches command reports counters.
+
+The static side is the prepared-file method guarded_words: a copy of another
+(prepared) file with the same words, every expected word checked first, so a
+profile can compile the patched variant next to the stock one.
+
+Tests: runtime/tests/test_code_patches.c (all-or-nothing, already-applied,
+alias trigger, registration rules), tools/tests/test_prepared_guarded_words.py.
+Interpreter fixtures that link dirty_ram_interp.c also link code_patches.c (the
+abort-stub generator cannot stub the data symbol). OpenBIOS emitter stamp
+refreshed: config_loader is a fingerprint input; regen_bios.sh --compare
+reports the BIOS output unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/AOT_SHARDING.md                          |  10 ++
+ docs/GAME_PROJECT_SETUP.md                    |  35 ++++++
+ generated/OpenBIOS.emitter.sha                |   2 +-
+ recompiler/CMakeLists.txt                     |   1 +
+ recompiler/src/config_loader.cpp              |  53 +++++++++
+ recompiler/src/config_loader.h                |  19 ++++
+ runtime/CMakeLists.txt                        |   8 ++
+ runtime/include/code_patches.h                |  75 ++++++++++++
+ runtime/runtime.cmake                         |   1 +
+ runtime/src/code_patches.c                    | 107 ++++++++++++++++++
+ runtime/src/debug_server.c                    |  22 ++++
+ runtime/src/dirty_ram_interp.c                |   5 +
+ runtime/src/main.cpp                          |  24 ++++
+ .../tests/test_break_guest_vector_interp.py   |   2 +-
+ runtime/tests/test_code_patches.c             | 106 +++++++++++++++++
+ .../tests/test_deferred_switch_interp_spin.py |   2 +-
+ .../tests/test_interp_refused_game_text.py    |   2 +-
+ runtime/tests/test_resume_sections_resync.py  |   2 +-
+ runtime/tests/test_static_code_validity.py    |   4 +-
+ tools/prepared_files.py                       |  37 +++++-
+ tools/tests/test_prepared_guarded_words.py    |  83 ++++++++++++++
+ 21 files changed, 592 insertions(+), 8 deletions(-)
+ create mode 100644 runtime/include/code_patches.h
+ create mode 100644 runtime/src/code_patches.c
+ create mode 100644 runtime/tests/test_code_patches.c
+ create mode 100644 tools/tests/test_prepared_guarded_words.py
+
+diff --git a/docs/AOT_SHARDING.md b/docs/AOT_SHARDING.md
+index 925e9db4..04eae626 100644
+--- a/docs/AOT_SHARDING.md
++++ b/docs/AOT_SHARDING.md
+@@ -182,6 +182,16 @@ magic is a required parameter.
+ extra parameters; both CRCs are checked and `consumed` is `18 + packed size`.
+ Method 1 and encrypted streams are rejected.
+ 
++`guarded_words`: a copy of another file (usually a prepared one) from
++`file_offset` to its end with whole little-endian words replaced. `base` is the
++guest address of the first source byte; `words` lists `{address, expected,
++replace}`. All expected words are checked before anything is written and any
++mismatch fails, so the profile cannot drift from the bytes it patches. It is the
++static side of a runtime guarded code patch (`[[code_patch]]` in `game.toml`,
++see [GAME_PROJECT_SETUP.md](GAME_PROJECT_SETUP.md)): give the patched image its
++own `fixed_address_extents` record over just the changed functions, and the
++static dispatcher then holds both variants and picks by the live bytes' CRC.
++
+ A packed image is rarely all code (its BSS, tables and replaced overlay area are
+ data). Use `fixed_address_extents` on the prepared file to name only the code runs,
+ each with its `sha256`, so data is never a producer: a data run decoded as code
+diff --git a/docs/GAME_PROJECT_SETUP.md b/docs/GAME_PROJECT_SETUP.md
+index 76c568e9..777bd1aa 100644
+--- a/docs/GAME_PROJECT_SETUP.md
++++ b/docs/GAME_PROJECT_SETUP.md
+@@ -310,6 +310,41 @@ multi-track `.cue`/`.bin` requirements.
+ 
+ ---
+ 
++## Guarded code patches
++
++A title enhancement sometimes needs to change code that is not in the boot EXE:
++an overlay, or an image the boot loader unpacks at run time, which a mod
++package's `main_exe` patch cannot reach. Declare it in `game.toml`:
++
++```toml
++[[code_patch]]
++id = "match_30fps_lock"          # unique, 1..47 characters
++enabled = true                   # false = not registered (player-editable)
++trigger_pc = "0x80021D5C"        # applied when the guest dispatches here
++words = [
++  { address = "0x80022994", expected = "0x0C017A6C", replace = "0x0C017022" },
++  # ...
++]
++```
++
++When the guest dispatches to `trigger_pc` (normally the overlay's entry, the
++first moment its bytes are known to be resident), the runtime checks every word.
++All original: every word is written through the host store path. All already
++replaced (re-entry, a savestate taken with the patch applied): nothing to do.
++Anything else: nothing is written and one `psxrecomp: code patch <id> not
++applied` line goes to stderr. The patched instructions are ordinary guest code
++on the normal cycle model. `PSX_CODE_PATCHES=0` registers none; the debug server's
++`code_patches` command reports applied / already / refused counts per patch.
++At most 8 patches of up to 64 words; a word may not replace itself (write a
++non-zero filler such as `or $zero,$zero,$zero`, `0x00000025`, instead of a nop
++over zero padding).
++
++For a static (AOT) build, also compile the patched variant: add a
++`guarded_words` prepared file with the same words over the stock image and a
++`fixed_address_extents` record for just the changed functions
++([AOT_SHARDING.md](AOT_SHARDING.md)). Otherwise the patched functions' CRC guards
++miss and they run on the interpreter.
++
+ ## Recommended repository layout
+ 
+ Everything game-specific lives at the **root** of *your* title repo. Framework
+diff --git a/generated/OpenBIOS.emitter.sha b/generated/OpenBIOS.emitter.sha
+index 0de9bbe6..62eb09fb 100644
+--- a/generated/OpenBIOS.emitter.sha
++++ b/generated/OpenBIOS.emitter.sha
+@@ -1 +1 @@
+-51708c6e4866fa2f60a0efcad23b3dfb557868621e3756622b079c08d0023a0b
++877d6adaa230d864ad12c338114030927b1f7b7424ba20ccd9213c988d6e422c
+diff --git a/recompiler/CMakeLists.txt b/recompiler/CMakeLists.txt
+index 268cf9ea..231d65a9 100644
+--- a/recompiler/CMakeLists.txt
++++ b/recompiler/CMakeLists.txt
+@@ -1467,6 +1467,7 @@ if(BUILD_TESTING)
+                 overlay_widescreen_callbacks
+                 pad_delivery
+                 pad_trace
++                prepared_guarded_words
+                 psx_chd
+                 rnc_propack
+                 sbi_registry
+diff --git a/recompiler/src/config_loader.cpp b/recompiler/src/config_loader.cpp
+index 36a0e1b2..ffa6d3f6 100644
+--- a/recompiler/src/config_loader.cpp
++++ b/recompiler/src/config_loader.cpp
+@@ -1396,6 +1396,58 @@ std::string mod_immediate_site_error(const ModImmediateSite& site) {
+     return {};
+ }
+ 
++// [[code_patch]] (docs/GAME_PROJECT_SETUP.md "Guarded code patches").
++static std::vector<CodePatchConfig> parse_code_patches(const toml::value& cfg,
++                                                      const fs::path& config_path) {
++    std::vector<CodePatchConfig> patches;
++    if (!cfg.contains("code_patch")) return patches;
++    const toml::value& arr = toml::find(cfg, "code_patch");
++    if (!arr.is_array())
++        throw std::runtime_error(fmt::format(
++            "{}: code_patch must be an array of tables ([[code_patch]])", config_path.string()));
++    std::set<std::string> ids;
++    for (const auto& item : arr.as_array()) {
++        for (const auto& [key, value] : item.as_table()) {
++            (void)value;
++            if (key != "id" && key != "enabled" && key != "trigger_pc" && key != "words" &&
++                key != "description")
++                throw std::runtime_error(fmt::format(
++                    "{}: code_patch: unknown key '{}'", config_path.string(), key));
++        }
++        CodePatchConfig patch;
++        patch.id = toml::find<std::string>(item, "id");
++        if (patch.id.empty() || patch.id.size() >= 48 || !ids.insert(patch.id).second)
++            throw std::runtime_error(fmt::format(
++                "{}: code_patch id '{}' must be unique, 1..47 characters",
++                config_path.string(), patch.id));
++        if (item.contains("enabled")) patch.enabled = toml::find<bool>(item, "enabled");
++        patch.trigger_pc = parse_hex(toml::find<std::string>(item, "trigger_pc"),
++                                     "code_patch.trigger_pc");
++        std::set<uint32_t> seen;
++        for (const auto& w : toml::find<toml::array>(item, "words")) {
++            CodePatchWordConfig word;
++            word.address = parse_hex(toml::find<std::string>(w, "address"), "code_patch.words.address");
++            word.expected = parse_hex(toml::find<std::string>(w, "expected"), "code_patch.words.expected");
++            word.replace = parse_hex(toml::find<std::string>(w, "replace"), "code_patch.words.replace");
++            if ((word.address & 3u) || word.expected == word.replace ||
++                !seen.insert(word.address & 0x1FFFFFFFu).second)
++                throw std::runtime_error(fmt::format(
++                    "{}: code_patch {}: word 0x{:08X} is unaligned, listed twice, or "
++                    "replaces a word with itself", config_path.string(), patch.id, word.address));
++            patch.words.push_back(word);
++        }
++        if ((patch.trigger_pc & 3u) || patch.words.empty() || patch.words.size() > 64)
++            throw std::runtime_error(fmt::format(
++                "{}: code_patch {}: needs an aligned trigger_pc and 1..64 words",
++                config_path.string(), patch.id));
++        patches.push_back(std::move(patch));
++    }
++    if (patches.size() > 8)
++        throw std::runtime_error(fmt::format(
++            "{}: at most 8 code_patch entries", config_path.string()));
++    return patches;
++}
++
+ // [[mod_immediate.sites]] (docs/config_schema.md "Mod immediates").
+ static std::vector<ModImmediateSite> parse_mod_immediate_sites(
+     const toml::value& cfg, const fs::path& config_path) {
+@@ -3181,6 +3233,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
+     }
+     reject_quality_presets(cfg, config_path);
+     loaded.mod_immediate_sites = parse_mod_immediate_sites(cfg, config_path);
++    loaded.code_patches = parse_code_patches(cfg, config_path);
+     return loaded;
+ }
+ 
+diff --git a/recompiler/src/config_loader.h b/recompiler/src/config_loader.h
+index 7bf3a481..695344a7 100644
+--- a/recompiler/src/config_loader.h
++++ b/recompiler/src/config_loader.h
+@@ -167,6 +167,23 @@ struct ModImmediateSite {
+     std::vector<uint16_t> values; // imm16 per selector 1..N
+ };
+ 
++// [[code_patch]]: title-declared guarded word patches for code that reaches RAM
++// at run time (an overlay or an image the boot loader unpacks). Applied when the
++// guest dispatches to trigger_pc, all words or none (runtime code_patches.h).
++// The static (AOT) build compiles the patched variant from a guarded_words
++// prepared file with the same words.
++struct CodePatchWordConfig {
++    uint32_t address = 0;
++    uint32_t expected = 0;
++    uint32_t replace = 0;
++};
++struct CodePatchConfig {
++    std::string id;
++    bool enabled = true;
++    uint32_t trigger_pc = 0;
++    std::vector<CodePatchWordConfig> words;
++};
++
+ // Empty on success; otherwise why `site` cannot be a mod-immediate site.
+ std::string mod_immediate_site_error(const ModImmediateSite& site);
+ 
+@@ -1564,6 +1581,8 @@ struct GameConfig {
+     std::vector<DrawDistanceClampSite> draw_distance_clamp_sites;
+     // [[mod_immediate.sites]]: run-time-selectable immediates (ModImmediateSite).
+     std::vector<ModImmediateSite> mod_immediate_sites;
++    // [[code_patch]]: guarded run-time word patches (CodePatchConfig).
++    std::vector<CodePatchConfig> code_patches;
+     // Guarded SLTU on SX<<16 against screen width<<16; both wide edges.
+     std::vector<WidescreenPackedXSite> ws_cull_packed_x_sites;
+     // A title-certified precision contract, not a generic register heuristic.
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index e87c9ee6..60df0223 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -2128,6 +2128,14 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
+     target_include_directories(kernel_patch_ranges_test PRIVATE include)
+     add_test(NAME kernel_patch_ranges_test COMMAND kernel_patch_ranges_test)
+ 
++    # Title code patches ([[code_patch]] in game.toml): all words or none, a
++    # no-op when already applied, triggered only by the declared entry PC.
++    add_executable(code_patches_test
++        tests/test_code_patches.c
++        src/code_patches.c)
++    target_include_directories(code_patches_test PRIVATE include)
++    add_test(NAME code_patches_test COMMAND code_patches_test)
++
+     # Kernel bless: the verify state of each row follows RAM writes only.
+     # Marking a range executable writes no RAM and must not reset the table;
+     # the generated BIOS dispatch does it on every RAM-alias dispatch of an
+diff --git a/runtime/include/code_patches.h b/runtime/include/code_patches.h
+new file mode 100644
+index 00000000..7bc97ac1
+--- /dev/null
++++ b/runtime/include/code_patches.h
+@@ -0,0 +1,75 @@
++/* code_patches.h — title-declared, guarded guest code patches.
++ *
++ * A title can declare word patches in game.toml ([[code_patch]]) for code that
++ * arrives in RAM at run time (an overlay or an image the boot loader unpacks),
++ * where a main_exe mod patch cannot reach. Each patch names a trigger PC
++ * (normally the overlay's entry point): when the guest dispatches to it, the
++ * patch checks the live bytes and then
++ *   - writes every word, if all of them hold their expected value;
++ *   - does nothing, if all of them already hold the replacement (re-entry,
++ *     savestate taken with the patch applied);
++ *   - refuses and writes nothing, otherwise (different disc revision, the
++ *     image is not resident, a partial overwrite). One stderr line per patch.
++ * Writes take the host store path (psx_host_write_word), so dirty-page and
++ * code-cache bookkeeping see them like any other RAM write; the patched code
++ * then runs as guest code on the normal cycle model. For a static (AOT)
++ * build, compile the patched image too (prepared file method guarded_words),
++ * or the patched functions fall back to the interpreter.
++ *
++ * Registration happens at startup (main.cpp, from GameConfig). Setting the
++ * environment variable PSX_CODE_PATCHES=0 registers none.
++ */
++#ifndef PSX_CODE_PATCHES_H
++#define PSX_CODE_PATCHES_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define PSX_CODE_PATCH_MAX        8u
++#define PSX_CODE_PATCH_MAX_WORDS 64u
++#define PSX_CODE_PATCH_ID_MAX    48u
++
++typedef struct PsxCodePatchWord {
++    uint32_t address;   /* guest address, word aligned */
++    uint32_t expected;  /* original word */
++    uint32_t replace;   /* patched word (must differ from expected) */
++} PsxCodePatchWord;
++
++typedef enum PsxCodePatchResult {
++    PSX_CODE_PATCH_APPLIED = 1,
++    PSX_CODE_PATCH_ALREADY = 2,
++    PSX_CODE_PATCH_REFUSED = 3
++} PsxCodePatchResult;
++
++/* 0 on success; -1 for an invalid patch (no words, too many, unaligned,
++ * duplicate address, expected == replace, id too long) or a full table. */
++int  psx_code_patch_register(const char *id, uint32_t trigger_pc,
++                             const PsxCodePatchWord *words, uint32_t count);
++void psx_code_patch_clear(void);
++
++/* Check and apply one word list against the live RAM (exposed for tests).
++ * *bad_address receives the first word that matched neither value. */
++PsxCodePatchResult psx_code_patch_apply_words(const PsxCodePatchWord *words,
++                                              uint32_t count,
++                                              uint32_t *bad_address);
++
++/* Per-patch counters for the debug server: 0 past the last patch. */
++int psx_code_patch_stats(uint32_t index, const char **id, uint32_t *trigger_pc,
++                         uint32_t *applied, uint32_t *already, uint32_t *refused);
++
++extern uint32_t g_psx_code_patch_count;
++void psx_code_patch_trigger(uint32_t phys);
++
++/* Called on every dispatch into RAM code; free while no patch is registered. */
++static inline void psx_code_patch_on_dispatch(uint32_t addr) {
++    if (g_psx_code_patch_count) psx_code_patch_trigger(addr & 0x1FFFFFFFu);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
+index df56e2c5..8f1f2ade 100644
+--- a/runtime/runtime.cmake
++++ b/runtime/runtime.cmake
+@@ -404,6 +404,7 @@ set(PSXRECOMP_RUNTIME_SOURCES
+     ${PSXRECOMP_ROOT}/runtime/src/psx_ram_geometry.c
+     ${PSXRECOMP_ROOT}/runtime/src/program_set_lock.c
+     ${PSXRECOMP_ROOT}/runtime/src/kernel_patch_ranges.c
++    ${PSXRECOMP_ROOT}/runtime/src/code_patches.c
+     ${PSXRECOMP_ROOT}/runtime/src/guest_tty.c
+     ${PSXRECOMP_ROOT}/runtime/src/gpu.c
+     ${PSXRECOMP_ROOT}/runtime/src/ws_ui_group.c
+diff --git a/runtime/src/code_patches.c b/runtime/src/code_patches.c
+new file mode 100644
+index 00000000..7caa4ab8
+--- /dev/null
++++ b/runtime/src/code_patches.c
+@@ -0,0 +1,107 @@
++/* code_patches.c — see code_patches.h for the contract. */
++#include "code_patches.h"
++#include "psx_memory.h"
++
++#include <stdio.h>
++#include <string.h>
++
++typedef struct CodePatch {
++    char             id[PSX_CODE_PATCH_ID_MAX];
++    uint32_t         trigger_phys;
++    uint32_t         count;
++    PsxCodePatchWord words[PSX_CODE_PATCH_MAX_WORDS];
++    uint32_t         applied, already, refused;
++} CodePatch;
++
++static CodePatch s_patches[PSX_CODE_PATCH_MAX];
++uint32_t g_psx_code_patch_count = 0;
++
++int psx_code_patch_register(const char *id, uint32_t trigger_pc,
++                            const PsxCodePatchWord *words, uint32_t count) {
++    if (!id || !words || count == 0 || count > PSX_CODE_PATCH_MAX_WORDS) return -1;
++    if (strlen(id) >= PSX_CODE_PATCH_ID_MAX) return -1;
++    if (g_psx_code_patch_count >= PSX_CODE_PATCH_MAX) return -1;
++    if (trigger_pc & 3u) return -1;
++    for (uint32_t i = 0; i < count; i++) {
++        if (words[i].address & 3u || words[i].expected == words[i].replace) return -1;
++        for (uint32_t j = 0; j < i; j++)
++            if ((words[j].address & 0x1FFFFFFFu) == (words[i].address & 0x1FFFFFFFu))
++                return -1;
++    }
++    CodePatch *p = &s_patches[g_psx_code_patch_count];
++    memset(p, 0, sizeof(*p));
++    memcpy(p->id, id, strlen(id) + 1);
++    p->trigger_phys = trigger_pc & 0x1FFFFFFFu;
++    p->count = count;
++    memcpy(p->words, words, count * sizeof(words[0]));
++    g_psx_code_patch_count++;
++    return 0;
++}
++
++void psx_code_patch_clear(void) {
++    g_psx_code_patch_count = 0;
++    memset(s_patches, 0, sizeof(s_patches));
++}
++
++PsxCodePatchResult psx_code_patch_apply_words(const PsxCodePatchWord *words,
++                                              uint32_t count,
++                                              uint32_t *bad_address) {
++    uint32_t original = 0, patched = 0;
++    if (bad_address) *bad_address = 0;
++    for (uint32_t i = 0; i < count; i++) {
++        uint32_t live = 0;
++        if (!psx_peek_word(words[i].address, &live)) {
++            if (bad_address) *bad_address = words[i].address;
++            return PSX_CODE_PATCH_REFUSED;
++        }
++        if (live == words[i].expected) original++;
++        else if (live == words[i].replace) patched++;
++        else {
++            if (bad_address) *bad_address = words[i].address;
++            return PSX_CODE_PATCH_REFUSED;
++        }
++    }
++    if (patched == count) return PSX_CODE_PATCH_ALREADY;
++    if (original != count) {
++        /* A mix of original and patched words: neither image. */
++        if (bad_address) *bad_address = words[0].address;
++        return PSX_CODE_PATCH_REFUSED;
++    }
++    for (uint32_t i = 0; i < count; i++)
++        psx_host_write_word(words[i].address, words[i].replace);
++    return PSX_CODE_PATCH_APPLIED;
++}
++
++void psx_code_patch_trigger(uint32_t phys) {
++    for (uint32_t i = 0; i < g_psx_code_patch_count; i++) {
++        CodePatch *p = &s_patches[i];
++        if (p->trigger_phys != phys) continue;
++        uint32_t bad = 0;
++        switch (psx_code_patch_apply_words(p->words, p->count, &bad)) {
++        case PSX_CODE_PATCH_APPLIED: p->applied++; break;
++        case PSX_CODE_PATCH_ALREADY: p->already++; break;
++        case PSX_CODE_PATCH_REFUSED:
++            if (p->refused++ == 0) {
++                uint32_t live = 0;
++                (void)psx_peek_word(bad, &live);
++                fprintf(stderr,
++                        "psxrecomp: code patch %s not applied: word 0x%08X is 0x%08X "
++                        "(expected-byte guard failed; running unmodified)\n",
++                        p->id, (unsigned)bad, (unsigned)live);
++            }
++            break;
++        }
++    }
++}
++
++int psx_code_patch_stats(uint32_t index, const char **id, uint32_t *trigger_pc,
++                         uint32_t *applied, uint32_t *already, uint32_t *refused) {
++    if (index >= g_psx_code_patch_count) return 0;
++    const CodePatch *p = &s_patches[index];
++    if (id) *id = p->id;
++    if (trigger_pc) *trigger_pc = 0x80000000u | p->trigger_phys;
++    if (applied) *applied = p->applied;
++    if (already) *already = p->already;
++    if (refused) *refused = p->refused;
++    return 1;
++}
+diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
+index fdaad901..7d51fc93 100644
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -67,6 +67,7 @@
+ #include "psx_cycles.h"
+ #include "timers.h"
+ #include "dirty_ram_interp.h"
++#include "code_patches.h"
+ #include "psx_memory.h"
+ #include "card_read_summary.h"
+ #include "card_data_writes.h"
+@@ -5397,6 +5398,26 @@ static void handle_write_ram(int id, const char *json)
+     send_ok(id);
+ }
+ 
++/* code_patches — title [[code_patch]] entries: how often each was applied,
++ * found already applied, or refused by its expected-byte guard. */
++static void handle_code_patches(int id, const char *json)
++{
++    (void)json;
++    char buf[2048];
++    int n = snprintf(buf, sizeof(buf), "{\"id\":%d,\"ok\":true,\"patches\":[", id);
++    const char *pid = 0;
++    uint32_t trig = 0, applied = 0, already = 0, refused = 0;
++    for (uint32_t i = 0; n < (int)sizeof(buf) - 200 &&
++                         psx_code_patch_stats(i, &pid, &trig, &applied, &already, &refused); i++)
++        n += snprintf(buf + n, sizeof(buf) - n,
++                      "%s{\"id\":\"%s\",\"trigger_pc\":\"0x%08X\",\"applied\":%u,"
++                      "\"already\":%u,\"refused\":%u}",
++                      i ? "," : "", pid, (unsigned)trig, (unsigned)applied,
++                      (unsigned)already, (unsigned)refused);
++    snprintf(buf + n, sizeof(buf) - n, "]}");
++    send_fmt("%s", buf);
++}
++
+ static void handle_write_bulk(int id, const char *json)
+ {
+     const char *error = debug_bulk_write(json);
+@@ -16833,6 +16854,7 @@ static const CmdEntry s_commands[] = {
+     { "read_ram",          handle_read_ram },
+     { "dump_ram",          handle_read_ram },   /* alias: one request, one response */
+     { "write_ram",         handle_write_ram },
++    { "code_patches",      handle_code_patches },
+     { "write_bulk",        handle_write_bulk },
+     { "gpu_state",         handle_gpu_state },
+     { "gpu_draw_time", handle_gpu_draw_time },
+diff --git a/runtime/src/dirty_ram_interp.c b/runtime/src/dirty_ram_interp.c
+index 26425aa1..02d718ea 100644
+--- a/runtime/src/dirty_ram_interp.c
++++ b/runtime/src/dirty_ram_interp.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "dirty_ram_interp.h"
++#include "code_patches.h"
+ #include "psx_static_calls.h"
+ #include "cpu_state.h"
+ #include "debug_server.h"
+@@ -3461,6 +3462,10 @@ int psx_native_tail_prepare(CPUState *cpu, uint32_t target,
+ #endif
+ 
+ static int dirty_ram_dispatch_inner(CPUState* cpu, uint32_t addr, uint32_t stop_addr) {
++    /* Title code patches ([[code_patch]]): an overlay's entry dispatch is the
++     * first moment its unpacked bytes are known to be resident. Free when
++     * none is registered. */
++    psx_code_patch_on_dispatch(addr);
+     /* phys = CODE identity (segment-stripped PC: compiled-body and overlay
+      * lookups, per-PC telemetry). ram_phys = BYTE identity (the live-geometry
+      * RAM offset the PC's instruction bytes live at: page classification).
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index ca29c054..734ada4c 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "cpu_state.h"
++#include "code_patches.h"
+ #include "mod_netplay.h"
+ #include "netplay_host_startup.hpp"
+ #include "mod_memory.h"
+@@ -20342,6 +20343,29 @@ int main(int argc, char** argv) {
+                 }
+                 (void)psx_mod_immediate_set_sites(sites.data(), (int)sites.size());
+             }
++            {
++                /* [[code_patch]]: guarded run-time word patches. Disabled ones
++                 * are skipped; PSX_CODE_PATCHES=0 skips them all. */
++                psx_code_patch_clear();
++                const char* cp_env = std::getenv("PSX_CODE_PATCHES");
++                const bool cp_off = cp_env && cp_env[0] == '0' && cp_env[1] == '\0';
++                for (const auto& patch : gc.code_patches) {
++                    if (!patch.enabled || cp_off) {
++                        std::fprintf(stderr, "psxrecomp: code patch %s off (%s)\n",
++                                     patch.id.c_str(),
++                                     cp_off ? "PSX_CODE_PATCHES=0" : "enabled = false");
++                        continue;
++                    }
++                    std::vector<PsxCodePatchWord> words;
++                    words.reserve(patch.words.size());
++                    for (const auto& w : patch.words)
++                        words.push_back({w.address, w.expected, w.replace});
++                    if (psx_code_patch_register(patch.id.c_str(), patch.trigger_pc,
++                                                words.data(), (uint32_t)words.size()) != 0)
++                        std::fprintf(stderr, "psxrecomp: code patch %s rejected (invalid)\n",
++                                     patch.id.c_str());
++                }
++            }
+             {
+                 std::vector<uint32_t> addresses, expected, thresholds;
+                 std::vector<uint32_t> object_regs, x_regs, z_regs, y_regs;
+diff --git a/runtime/tests/test_break_guest_vector_interp.py b/runtime/tests/test_break_guest_vector_interp.py
+index 27236f6f..e7ed61d9 100644
+--- a/runtime/tests/test_break_guest_vector_interp.py
++++ b/runtime/tests/test_break_guest_vector_interp.py
+@@ -53,7 +53,7 @@ if __name__ == '__main__':
+     with tempfile.TemporaryDirectory() as root:
+         for opt in ('-O0', '-O2'):
+             build_and_run(args.cc, here, here.parent, opt, Path(root),
+-                          ['dirty_ram_interp.c'], 'test_break_guest_vector_interp.c',
++                          ['dirty_ram_interp.c', 'code_patches.c'], 'test_break_guest_vector_interp.c',
+                           defines=('PSX_HAS_GAME_DISPATCH', 'PSX_NO_DEBUG_TOOLS'))
+             build_and_run(args.cc, here, here.parent, opt, Path(root),
+                           ['traps.c'], 'test_break_guest_vector_report.c')
+diff --git a/runtime/tests/test_code_patches.c b/runtime/tests/test_code_patches.c
+new file mode 100644
+index 00000000..c946d7e8
+--- /dev/null
++++ b/runtime/tests/test_code_patches.c
+@@ -0,0 +1,106 @@
++/* test_code_patches.c — guarded title code patches (code_patches.c).
++ *
++ * The contract: a patch writes all of its words only when every one of them
++ * holds its original value, is a no-op when all already hold the patched value,
++ * and otherwise writes nothing at all. The trigger fires only on its own PC
++ * (any KSEG alias), and registration rejects malformed patches.
++ */
++#include "code_patches.h"
++
++#include <stdio.h>
++#include <string.h>
++
++static int s_fails = 0;
++static void expect(int cond, const char *what) {
++    if (!cond) { fprintf(stderr, "FAIL: %s\n", what); s_fails++; }
++}
++
++/* Fake guest RAM at physical 0x10000..0x10100, standing in for memory.c. */
++#define LO 0x10000u
++static uint32_t ram[64];
++static unsigned s_writes = 0;
++
++int psx_peek_word(uint32_t addr, uint32_t *out) {
++    uint32_t phys = addr & 0x1FFFFFFFu;
++    if (phys < LO || phys >= LO + sizeof(ram) || (phys & 3u)) return 0;
++    *out = ram[(phys - LO) / 4];
++    return 1;
++}
++
++void psx_host_write_word(uint32_t addr, uint32_t val) {
++    uint32_t phys = addr & 0x1FFFFFFFu;
++    ram[(phys - LO) / 4] = val;
++    s_writes++;
++}
++
++static void reset_ram(void) {
++    for (unsigned i = 0; i < 64; i++) ram[i] = 0x11110000u + i;
++    s_writes = 0;
++}
++
++static const PsxCodePatchWord W[3] = {
++    { 0x80010004u, 0x11110001u, 0xAAAA0001u },
++    { 0x80010008u, 0x11110002u, 0xAAAA0002u },
++    { 0x80010010u, 0x11110004u, 0xAAAA0004u },
++};
++
++int main(void) {
++    uint32_t bad = 0;
++
++    reset_ram();
++    expect(psx_code_patch_apply_words(W, 3, &bad) == PSX_CODE_PATCH_APPLIED, "applies");
++    expect(ram[1] == 0xAAAA0001u && ram[2] == 0xAAAA0002u && ram[4] == 0xAAAA0004u,
++           "all words written");
++    expect(ram[3] == 0x11110003u, "neighbour untouched");
++    expect(psx_code_patch_apply_words(W, 3, &bad) == PSX_CODE_PATCH_ALREADY &&
++           s_writes == 3, "second apply is a no-op");
++
++    reset_ram();
++    ram[4] = 0x12345678u;
++    expect(psx_code_patch_apply_words(W, 3, &bad) == PSX_CODE_PATCH_REFUSED, "refuses");
++    expect(bad == 0x80010010u, "names the mismatching word");
++    expect(s_writes == 0 && ram[1] == 0x11110001u, "refusal writes nothing");
++
++    reset_ram();
++    ram[1] = 0xAAAA0001u;   /* half patched */
++    expect(psx_code_patch_apply_words(W, 3, &bad) == PSX_CODE_PATCH_REFUSED &&
++           s_writes == 0, "mixed original/patched refuses");
++
++    PsxCodePatchWord outside = { 0x80200000u, 1u, 2u };
++    expect(psx_code_patch_apply_words(&outside, 1, &bad) == PSX_CODE_PATCH_REFUSED &&
++           bad == 0x80200000u, "unreadable word refuses");
++
++    /* Registration and trigger. */
++    psx_code_patch_clear();
++    PsxCodePatchWord unaligned = { 0x80010006u, 1u, 2u };
++    PsxCodePatchWord same = { 0x80010004u, 1u, 1u };
++    PsxCodePatchWord dup[2] = { { 0x80010004u, 1u, 2u }, { 0xA0010004u, 3u, 4u } };
++    expect(psx_code_patch_register("x", 0x80010000u, &unaligned, 1) == -1, "unaligned rejected");
++    expect(psx_code_patch_register("x", 0x80010000u, &same, 1) == -1, "no-op word rejected");
++    expect(psx_code_patch_register("x", 0x80010000u, dup, 2) == -1, "alias duplicate rejected");
++    expect(psx_code_patch_register("x", 0x80010000u, W, 0) == -1, "empty rejected");
++    expect(psx_code_patch_register("x", 0x80010002u, W, 3) == -1, "unaligned trigger rejected");
++    expect(g_psx_code_patch_count == 0, "nothing registered");
++
++    reset_ram();
++    expect(psx_code_patch_register("lock", 0x80010000u, W, 3) == 0, "registers");
++    psx_code_patch_on_dispatch(0x80010040u);
++    expect(s_writes == 0, "other PC does not trigger");
++    psx_code_patch_on_dispatch(0xA0010000u);
++    expect(s_writes == 3 && ram[2] == 0xAAAA0002u, "trigger via KSEG1 alias applies");
++    psx_code_patch_on_dispatch(0x80010000u);
++    const char *id = 0; uint32_t trig = 0, a = 0, al = 0, r = 0;
++    expect(psx_code_patch_stats(0, &id, &trig, &a, &al, &r) == 1 && !strcmp(id, "lock") &&
++           trig == 0x80010000u && a == 1 && al == 1 && r == 0, "counters");
++    reset_ram();
++    ram[2] = 0;
++    psx_code_patch_on_dispatch(0x80010000u);
++    psx_code_patch_on_dispatch(0x80010000u);
++    expect(psx_code_patch_stats(0, 0, 0, &a, &al, &r) == 1 && r == 2 && s_writes == 0,
++           "refusals counted, nothing written");
++    expect(psx_code_patch_stats(1, 0, 0, 0, 0, 0) == 0, "past the end");
++
++    if (s_fails) { fprintf(stderr, "%d failure(s)\n", s_fails); return 1; }
++    printf("code_patches: all checks passed\n");
++    return 0;
++}
+diff --git a/runtime/tests/test_deferred_switch_interp_spin.py b/runtime/tests/test_deferred_switch_interp_spin.py
+index 53ebba3a..b454773e 100644
+--- a/runtime/tests/test_deferred_switch_interp_spin.py
++++ b/runtime/tests/test_deferred_switch_interp_spin.py
+@@ -26,6 +26,6 @@ if __name__ == '__main__':
+             work = Path(root) / opt.strip('-')
+             work.mkdir()
+             build_and_run(args.cc, here, src_root, opt, work,
+-                          ['dirty_ram_interp.c'], 'test_deferred_switch_interp_spin.c',
++                          ['dirty_ram_interp.c', 'code_patches.c'], 'test_deferred_switch_interp_spin.c',
+                           defines=('PSX_HAS_GAME_DISPATCH', 'PSX_NO_DEBUG_TOOLS'))
+     print('PASS: a deferred thread switch is taken while an interpreted thread spins (O0/O2)')
+diff --git a/runtime/tests/test_interp_refused_game_text.py b/runtime/tests/test_interp_refused_game_text.py
+index 72d0fe7d..bbb53a8c 100644
+--- a/runtime/tests/test_interp_refused_game_text.py
++++ b/runtime/tests/test_interp_refused_game_text.py
+@@ -18,6 +18,6 @@ if __name__ == '__main__':
+     with tempfile.TemporaryDirectory() as root:
+         for opt in ('-O0', '-O2'):
+             build_and_run(args.cc, here, here.parent, opt, Path(root),
+-                          ['dirty_ram_interp.c'], 'test_interp_refused_game_text.c',
++                          ['dirty_ram_interp.c', 'code_patches.c'], 'test_interp_refused_game_text.c',
+                           defines=('PSX_HAS_GAME_DISPATCH', 'PSX_NO_DEBUG_TOOLS'))
+     print('PASS: interpretation runs through refused game text (O0/O2)')
+diff --git a/runtime/tests/test_resume_sections_resync.py b/runtime/tests/test_resume_sections_resync.py
+index 24d17945..c0136ce9 100644
+--- a/runtime/tests/test_resume_sections_resync.py
++++ b/runtime/tests/test_resume_sections_resync.py
+@@ -18,7 +18,7 @@ if __name__ == '__main__':
+     with tempfile.TemporaryDirectory() as root:
+         for opt in ('-O0', '-O2'):
+             build_and_run(args.cc, here, here.parent, opt, Path(root),
+-                          ['interrupts.c', 'dirty_ram_interp.c', 'psx_cycles.c'],
++                          ['interrupts.c', 'dirty_ram_interp.c', 'code_patches.c', 'psx_cycles.c'],
+                           'test_resume_sections_resync.c',
+                           defines=('PSX_NO_DEBUG_TOOLS',))
+     print('PASS: load resyncs keep checkpoint state once (O0/O2)')
+diff --git a/runtime/tests/test_static_code_validity.py b/runtime/tests/test_static_code_validity.py
+index 974f722e..d35ec973 100644
+--- a/runtime/tests/test_static_code_validity.py
++++ b/runtime/tests/test_static_code_validity.py
+@@ -42,7 +42,7 @@ def main():
+                 subprocess.run([str(exe), 'forced'], env=env, check=True, timeout=30)
+         for opt in ('-O0', '-O2'):
+             build_and_run(args.cc, runtime / 'tests', runtime, opt, work,
+-                          ['dirty_ram_interp.c', 'static_code_validity.c'],
++                          ['dirty_ram_interp.c', 'code_patches.c', 'static_code_validity.c'],
+                           'test_static_native_entry.c',
+                           defines=('PSX_HAS_GAME_DISPATCH', 'PSX_NO_DEBUG_TOOLS',
+                                    'PSX_NATIVE_STATIC_CALLS=1'))
+@@ -51,7 +51,7 @@ def main():
+         if args.native_tail:
+             for opt in ('-O0', '-O2'):
+                 build_and_run(args.cc, runtime / 'tests', runtime, opt, work,
+-                              ['dirty_ram_interp.c', 'static_code_validity.c'],
++                              ['dirty_ram_interp.c', 'code_patches.c', 'static_code_validity.c'],
+                               'test_static_native_entry.c',
+                               defines=('PSX_HAS_GAME_DISPATCH', 'PSX_NO_DEBUG_TOOLS',
+                                        'PSX_NATIVE_STATIC_CALLS=1', 'PSX_NATIVE_TAIL_CHAINS=1'),
+diff --git a/tools/prepared_files.py b/tools/prepared_files.py
+index 669c8ea1..ba09f6fb 100644
+--- a/tools/prepared_files.py
++++ b/tools/prepared_files.py
+@@ -32,6 +32,15 @@ profile's other sections.
+     bpe_container   block-wise byte-pair expansion (tools/bpe_container.py); `magic`
+     rnc_propack     RNC ProPack method 2 (tools/rnc_propack.py); no extra keys,
+                     both header CRCs are checked, consumed = 18 + packed size
++    guarded_words   a copy of the source (usually another prepared file) from
++                    `file_offset` to its end, with whole little-endian words
++                    replaced: `base` is the guest address of the first source
++                    byte, `words` a list of {"address", "expected", "replace"}.
++                    Every expected word is checked before anything is written
++                    and any mismatch fails; consumed = the rest of the source.
++                    This is the static (AOT) side of a runtime guarded code
++                    patch (game.toml [[code_patch]]), so a patched variant can
++                    be compiled next to the stock one.
+ """
+ import hashlib
+ 
+@@ -55,10 +64,36 @@ def _rnc_propack(data, spec):
+     return rnc_propack.decode(data)
+ 
+ 
++def _guarded_words(data, spec):
++    base = number(spec['base'])
++    words = spec['words']
++    if not isinstance(words, list) or not words:
++        raise ValueError('guarded_words needs a non-empty words list')
++    edits = {}
++    for w in words:
++        address, expected, replace = (number(w[k]) for k in ('address', 'expected', 'replace'))
++        offset = address - base
++        if address & 3 or not 0 <= offset <= len(data) - 4:
++            raise ValueError(f'word {address:#010x} is unaligned or outside the source')
++        if offset in edits:
++            raise ValueError(f'word {address:#010x} is listed twice')
++        if not (0 <= expected <= 0xFFFFFFFF and 0 <= replace <= 0xFFFFFFFF):
++            raise ValueError(f'word {address:#010x}: values must be 32-bit')
++        live = int.from_bytes(data[offset:offset + 4], 'little')
++        if live != expected:
++            raise ValueError(f'word {address:#010x} is {live:#010x}, expected {expected:#010x}')
++        edits[offset] = replace
++    out = bytearray(data)
++    for offset, replace in edits.items():
++        out[offset:offset + 4] = replace.to_bytes(4, 'little')
++    return bytes(out), len(data)
++
++
+ # method -> (decoder(data_from_source_offset, spec) -> (output, consumed),
+ #            keys the spec must declare beyond the common ones)
+ METHODS = {'bpe_container': (_bpe_container, ('magic',)),
+-           'rnc_propack': (_rnc_propack, ())}
++           'rnc_propack': (_rnc_propack, ()),
++           'guarded_words': (_guarded_words, ('base', 'words'))}
+ COMMON_KEYS = ('name', 'method', 'source', 'consumed', 'source_sha256', 'size', 'sha256')
+ 
+ 
+diff --git a/tools/tests/test_prepared_guarded_words.py b/tools/tests/test_prepared_guarded_words.py
+new file mode 100644
+index 00000000..f24c0cb2
+--- /dev/null
++++ b/tools/tests/test_prepared_guarded_words.py
+@@ -0,0 +1,83 @@
++"""guarded_words prepared-file method on invented bytes; no game data."""
++import hashlib
++import struct
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import prepared_files
++
++
++class FakeDisc:
++    def __init__(self, files):
++        self.files = {k.upper(): v for k, v in files.items()}
++
++    def read(self, name):
++        return self.files[name.upper()]
++
++
++HEADER = b"H" * 0x10
++BODY = struct.pack("<8I", 0x27BDFFE8, 0x0C001234, 0x00002021, 0, 0, 0, 0x03E00008, 0)
++BASE = 0x80010000
++
++
++def spec_for(words, source_bytes, expected_out):
++    return dict(name="PREPARED/PATCHED.IMG", method="guarded_words",
++                source={"file": "PROG.BIN", "file_offset": hex(len(HEADER))},
++                base=hex(BASE), words=words,
++                consumed=hex(len(source_bytes)),
++                source_sha256=hashlib.sha256(source_bytes).hexdigest(),
++                size=hex(len(expected_out)), sha256=hashlib.sha256(expected_out).hexdigest())
++
++
++class GuardedWordsTest(unittest.TestCase):
++    def setUp(self):
++        self.disc = FakeDisc({"PROG.BIN": HEADER + BODY})
++        self.words = [dict(address=hex(BASE + 4), expected="0x0C001234", replace="0x0C004007"),
++                      dict(address=hex(BASE + 12), expected="0x00000000", replace="0x24040002")]
++        out = bytearray(BODY)
++        out[4:8] = (0x0C004007).to_bytes(4, "little")
++        out[12:16] = (0x24040002).to_bytes(4, "little")
++        self.expected = bytes(out)
++
++    def test_applies_all_words(self):
++        view = prepared_files.prepare(
++            self.disc, {"prepared_files": [spec_for(self.words, BODY, self.expected)]})
++        self.assertEqual(view.read("prepared/patched.img"), self.expected)
++        self.assertEqual(view.receipts[0]["method"], "guarded_words")
++
++    def test_chains_from_another_prepared_file(self):
++        middle = self.expected[:8] + BODY[8:]
++        first = spec_for(self.words[:1], BODY, middle)
++        second = dict(spec_for(self.words[1:], middle, self.expected),
++                      name="PREPARED/TWICE.IMG",
++                      source={"file": "PREPARED/PATCHED.IMG", "file_offset": "0x0"})
++        view = prepared_files.prepare(self.disc, {"prepared_files": [first, second]})
++        self.assertEqual(view.read("PREPARED/TWICE.IMG"), self.expected)
++
++    def test_any_mismatch_refuses_everything(self):
++        words = self.words + [dict(address=hex(BASE + 24), expected="0x12345678", replace="0")]
++        with self.assertRaisesRegex(prepared_files.PreparedError, "expected 0x12345678"):
++            prepared_files.prepare(self.disc, {"prepared_files": [spec_for(words, BODY, self.expected)]})
++
++    def test_rejects_bad_words(self):
++        for bad, msg in ((dict(address=hex(BASE + 2), expected="0", replace="0"), "unaligned"),
++                         (dict(address=hex(BASE + 32), expected="0", replace="0"), "outside"),
++                         (dict(address=hex(BASE - 4), expected="0", replace="0"), "outside")):
++            with self.assertRaisesRegex(prepared_files.PreparedError, msg):
++                prepared_files.prepare(self.disc, {"prepared_files": [spec_for([bad], BODY, BODY)]})
++        twice = [self.words[0], self.words[0]]
++        with self.assertRaisesRegex(prepared_files.PreparedError, "listed twice"):
++            prepared_files.prepare(self.disc, {"prepared_files": [spec_for(twice, BODY, BODY)]})
++        with self.assertRaisesRegex(prepared_files.PreparedError, "non-empty"):
++            prepared_files.prepare(self.disc, {"prepared_files": [spec_for([], BODY, BODY)]})
++
++    def test_output_hash_is_pinned(self):
++        spec = dict(spec_for(self.words, BODY, self.expected), sha256="0" * 64)
++        with self.assertRaisesRegex(prepared_files.PreparedError, "decoded bytes changed"):
++            prepared_files.prepare(self.disc, {"prepared_files": [spec]})
++
++
++if __name__ == "__main__":
++    unittest.main()

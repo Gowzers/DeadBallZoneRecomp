@@ -1,0 +1,32 @@
+From 6fbecd71e7c9987472236da19a9e628be5bd376d Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 05/11] tests: idle GPU drawing model for the DMA linked-list
+ fixture
+
+The GPU drawing-time model (runtime: model GPU drawing time) made dma.c ask
+gpu.c when the GPU takes the list's last command. The fixture links dma.c
+without gpu.c, so the call became an abort() stub. Provide an idle GPU
+(every command already started), which keeps the fixture about the walk's
+CPU hold only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/tests/test_dma_gpu_list_cpu_hold.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/runtime/tests/test_dma_gpu_list_cpu_hold.c b/runtime/tests/test_dma_gpu_list_cpu_hold.c
+index f5baca56..aec3cd56 100644
+--- a/runtime/tests/test_dma_gpu_list_cpu_hold.c
++++ b/runtime/tests/test_dma_gpu_list_cpu_hold.c
+@@ -68,6 +68,10 @@ uint32_t g_psx_ram_size = 0x00200000u;
+ uint32_t g_psx_ram_mask = 0x001FFFFFu;
+ static uint8_t ram[0x00200000u];
+ uint8_t *memory_get_ram_ptr(void) { return ram; }
++/* gpu.c's drawing-time model: an idle GPU (every command already started),
++ * so the linked-list completion is not deferred and this fixture pins only
++ * the walk's CPU hold. */
++uint64_t gpu_draw_last_start(void) { return 0; }
+ uint32_t psx_read_word(uint32_t a) {
+     uint32_t v; memcpy(&v, ram + (a & 0x1FFFFCu), 4); return v;
+ }

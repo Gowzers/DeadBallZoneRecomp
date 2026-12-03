@@ -1,0 +1,50 @@
+# Match round trip: language select -> TUSSLE -> team select -> weapon setup -> match,
+# then pause -> SELECT (in-game menu) -> CONCEDE MATCH + EXIT -> EXIT -> back to FEND.
+# Format: <frame> [N:]BUTTONS  ('-' releases). Player 1 only. Guest frames @60 Hz.
+# Verified 2026-11-29 (runs b..h). Menus wait for input, so presses up to the match are
+# robust. Frame timings inside GAME depend on guest timing: for byte-reproducible runs set
+# PSX_OVERLAY_AUTOCOMPILE_OFF=1 (see docs/running.md).
+# Expected: FEND main menu ~4920, team select ~5220, GAME loading ~6760, weaponry ~7240,
+# match ~7420, paused 8900, in-game menu ~9220, quit prompt ~9440, stats+loading ~9600,
+# FEND main menu again ~10320, attract DEMO MODE ~12600.
+# Run through tools/scripted_run.py: fresh blank memory cards, never saves/ (W5).
+4500 CROSS
+4506 -
+5200 CROSS
+5206 -
+5600 CROSS
+5606 -
+5800 CROSS
+5806 -
+6000 CROSS
+6006 -
+6200 CROSS
+6206 -
+6400 CROSS
+6406 -
+7400 CROSS
+7406 -
+8900 START
+8906 -
+9000 TRIANGLE
+9006 -
+9200 SELECT
+9206 -
+9260 DOWN
+9266 -
+9280 DOWN
+9286 -
+9300 DOWN
+9306 -
+9320 DOWN
+9326 -
+9340 DOWN
+9346 -
+9360 DOWN
+9366 -
+9420 CROSS
+9426 -
+9500 DOWN
+9506 -
+9540 CROSS
+9546 -

@@ -1,0 +1,780 @@
+From c795897ef2cf0c649a059a7b5329f52136c4bb05 Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 09/11] Title fullscreen default and Esc quit prompt
+
+[video] fullscreen = 0|1|2 in game.toml declares the title's default window
+mode (like window_width); settings.toml [video] fullscreen still overrides
+it. Capture runs now always open windowed, like hidden-window runs.
+
+Esc in play opens a "Quit game? Are you sure?" overlay in the style of the
+save-state menu: the guest pauses, No is preselected, arrows / D-pad pick,
+Return / Space / Cross confirm, Esc / Backspace / Circle cancel, Y / N act
+directly. Open host menus still consume Esc themselves. Builds without the
+shared recomp-ui game menu open the prompt from the Back + L3 pad chord.
+Never in netplay, unattended runs or over another menu. The 8x8 font moves
+to psx_font8x8.h, shared with the save-state menu.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/config_schema.md                         |   7 +
+ recompiler/src/config_loader.cpp              |   9 ++
+ recompiler/src/config_loader.h                |   7 +
+ .../tests/video_enhancement_settings_test.cpp |  27 ++++
+ runtime/CMakeLists.txt                        |   5 +
+ runtime/include/psx_font8x8.h                 |  43 +++++
+ runtime/include/psx_quit_prompt.h             |  41 +++++
+ runtime/runtime.cmake                         |   1 +
+ runtime/src/host_osd.c                        |   2 +
+ runtime/src/main.cpp                          | 124 +++++++++++++-
+ runtime/src/psx_host_menu.c                   |   2 +
+ runtime/src/psx_quit_prompt.c                 | 151 ++++++++++++++++++
+ runtime/src/psx_savestate_menu.c              |  36 +----
+ runtime/tests/test_host_osd_diagnostics.c     |   1 +
+ runtime/tests/test_quit_prompt.c              |  55 +++++++
+ 15 files changed, 475 insertions(+), 36 deletions(-)
+ create mode 100644 runtime/include/psx_font8x8.h
+ create mode 100644 runtime/include/psx_quit_prompt.h
+ create mode 100644 runtime/src/psx_quit_prompt.c
+ create mode 100644 runtime/tests/test_quit_prompt.c
+
+diff --git a/docs/config_schema.md b/docs/config_schema.md
+index db482c9a..3ef4a06f 100644
+--- a/docs/config_schema.md
++++ b/docs/config_schema.md
+@@ -923,6 +923,13 @@ unchanged. It is the title's legacy form of the baseline: an
+ `internal_resolution`, or the player's choice, supersedes it. `settings.toml`
+ `window_width` accepts 640 to 7680.
+ 
++`fullscreen = 0|1|2` (game.toml `[video]`) is the title's default window mode:
++0 windowed (the default when absent), 1 borderless desktop fullscreen, 2
++exclusive fullscreen. The player's `settings.toml` `[video] fullscreen` (saved
++by the in-game menu and the launcher) overrides it, and Alt+Return / Ctrl+F
++toggles live as before. `--hidden-window` and capture runs (`--capture-out`)
++always open windowed.
++
+ ### Bloom (`bloom`)
+ 
+ Opt-in glow around lights, OpenGL only. Off (0) changes nothing.
+diff --git a/recompiler/src/config_loader.cpp b/recompiler/src/config_loader.cpp
+index 4e60c044..0e4b7d46 100644
+--- a/recompiler/src/config_loader.cpp
++++ b/recompiler/src/config_loader.cpp
+@@ -957,6 +957,15 @@ static RuntimeConfig parse_runtime_block(const toml::value& cfg, const fs::path&
+             }
+             rt.video_window_width = static_cast<int>(n);
+         }
++        if (video.contains("fullscreen")) {
++            const auto n = toml::find<int64_t>(video, "fullscreen");
++            if (n < 0 || n > 2) {
++                throw std::runtime_error(fmt::format(
++                    "[video] fullscreen must be 0 (windowed), 1 (borderless) or "
++                    "2 (exclusive): {}", n));
++            }
++            rt.video_fullscreen = static_cast<int>(n);
++        }
+         if (video.contains("antialiasing")) {
+             rt.video_antialiasing = toml::find<bool>(video, "antialiasing");
+         }
+diff --git a/recompiler/src/config_loader.h b/recompiler/src/config_loader.h
+index 22f70f33..0b4936f4 100644
+--- a/recompiler/src/config_loader.h
++++ b/recompiler/src/config_loader.h
+@@ -521,6 +521,13 @@ struct RuntimeConfig {
+     // the historical fit-to-display behavior; player settings may override it.
+     int                   video_window_width = 0;
+ 
++    // Optional initial window mode declared by the title profile: 0 windowed,
++    // 1 borderless desktop fullscreen, 2 exclusive fullscreen (the same
++    // tri-state as settings.toml [video] fullscreen, which overrides it).
++    // -1 = not declared (windowed). Hidden-window and capture runs stay
++    // windowed regardless.
++    int                   video_fullscreen = -1;
++
+     // antialiasing: when true the present path uses linear filtering when
+     // scaling the framebuffer to the window (smooths the supersample
+     // downscale and any window resize). false = nearest (sharp pixels).
+diff --git a/recompiler/tests/video_enhancement_settings_test.cpp b/recompiler/tests/video_enhancement_settings_test.cpp
+index 432b00e6..04256727 100644
+--- a/recompiler/tests/video_enhancement_settings_test.cpp
++++ b/recompiler/tests/video_enhancement_settings_test.cpp
+@@ -101,6 +101,32 @@ static void test_game_toml_opt_in() {
+     fs::remove(p);
+ }
+ 
++static void test_game_fullscreen_default() {
++    fs::path p = write_game_toml("psxrecomp_fullscreen_default.toml", "");
++    auto gc = PSXRecompV4::load_game_config(p);
++    check(gc.runtime.video_fullscreen == -1,
++          "[video] fullscreen absent = not declared (-1)");
++    fs::remove(p);
++    p = write_game_toml("psxrecomp_fullscreen_borderless.toml",
++        "[video]\n"
++        "fullscreen = 1\n");
++    gc = PSXRecompV4::load_game_config(p);
++    check(gc.runtime.video_fullscreen == 1,
++          "[video] fullscreen = 1 is honoured");
++    fs::remove(p);
++    p = write_game_toml("psxrecomp_fullscreen_bad.toml",
++        "[video]\n"
++        "fullscreen = 3\n");
++    bool rejected = false;
++    try {
++        (void)PSXRecompV4::load_game_config(p);
++    } catch (const std::exception&) {
++        rejected = true;
++    }
++    check(rejected, "[video] fullscreen rejects values above 2");
++    fs::remove(p);
++}
++
+ static void test_game_window_width_validation() {
+     fs::path p = write_game_toml("psxrecomp_window_too_small.toml",
+         "[video]\n"
+@@ -681,6 +707,7 @@ int main() {
+     test_defaults_off();
+     test_game_toml_opt_in();
+     test_game_window_width_validation();
++    test_game_fullscreen_default();
+     test_knobs_independent();
+     test_retired_player_look_keys();
+     test_internal_resolution_auto();
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 60df0223..63484b37 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -1321,6 +1321,11 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
+     target_include_directories(host_osd_wrap_test PRIVATE include)
+     add_test(NAME host_osd_wrap_test COMMAND host_osd_wrap_test)
+ 
++    add_executable(quit_prompt_test
++        tests/test_quit_prompt.c src/psx_quit_prompt.c)
++    target_include_directories(quit_prompt_test PRIVATE include)
++    add_test(NAME quit_prompt_test COMMAND quit_prompt_test)
++
+     add_executable(host_osd_diagnostics_test
+         tests/test_host_osd_diagnostics.c src/host_osd.c)
+     target_include_directories(host_osd_diagnostics_test PRIVATE
+diff --git a/runtime/include/psx_font8x8.h b/runtime/include/psx_font8x8.h
+new file mode 100644
+index 00000000..969074c1
+--- /dev/null
++++ b/runtime/include/psx_font8x8.h
+@@ -0,0 +1,43 @@
++/* psx_font8x8.h - 8x8 bitmap font shared by the host overlays (save-state
++ * menu, quit prompt). Glyphs for ASCII 32..90; callers fold lowercase to
++ * uppercase and map anything else to '?'. Bit 0 is the leftmost pixel. */
++#ifndef PSX_FONT8X8_H
++#define PSX_FONT8X8_H
++
++#include <stdint.h>
++
++/* Public-domain 8x8 ASCII 32..90 subset from font8x8_basic. */
++static const uint8_t PSX_FONT8X8[59][8] = {
++    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
++    {0x36,0x36,0x00,0x00,0x00,0x00,0x00,0x00}, {0x36,0x36,0x7F,0x36,0x7F,0x36,0x36,0x00},
++    {0x0C,0x3E,0x03,0x1E,0x30,0x1F,0x0C,0x00}, {0x00,0x63,0x33,0x18,0x0C,0x66,0x63,0x00},
++    {0x1C,0x36,0x1C,0x6E,0x3B,0x33,0x6E,0x00}, {0x06,0x06,0x03,0x00,0x00,0x00,0x00,0x00},
++    {0x18,0x0C,0x06,0x06,0x06,0x0C,0x18,0x00}, {0x06,0x0C,0x18,0x18,0x18,0x0C,0x06,0x00},
++    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00}, {0x00,0x0C,0x0C,0x3F,0x0C,0x0C,0x00,0x00},
++    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C,0x06}, {0x00,0x00,0x00,0x3F,0x00,0x00,0x00,0x00},
++    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C,0x00}, {0x60,0x30,0x18,0x0C,0x06,0x03,0x01,0x00},
++    {0x3E,0x63,0x73,0x7B,0x6F,0x67,0x3E,0x00}, {0x0C,0x0E,0x0C,0x0C,0x0C,0x0C,0x3F,0x00},
++    {0x1E,0x33,0x30,0x1C,0x06,0x33,0x3F,0x00}, {0x1E,0x33,0x30,0x1C,0x30,0x33,0x1E,0x00},
++    {0x38,0x3C,0x36,0x33,0x7F,0x30,0x78,0x00}, {0x3F,0x03,0x1F,0x30,0x30,0x33,0x1E,0x00},
++    {0x1C,0x06,0x03,0x1F,0x33,0x33,0x1E,0x00}, {0x3F,0x33,0x30,0x18,0x0C,0x0C,0x0C,0x00},
++    {0x1E,0x33,0x33,0x1E,0x33,0x33,0x1E,0x00}, {0x1E,0x33,0x33,0x3E,0x30,0x18,0x0E,0x00},
++    {0x00,0x0C,0x0C,0x00,0x00,0x0C,0x0C,0x00}, {0x00,0x0C,0x0C,0x00,0x00,0x0C,0x0C,0x06},
++    {0x18,0x0C,0x06,0x03,0x06,0x0C,0x18,0x00}, {0x00,0x00,0x3F,0x00,0x00,0x3F,0x00,0x00},
++    {0x06,0x0C,0x18,0x30,0x18,0x0C,0x06,0x00}, {0x1E,0x33,0x30,0x18,0x0C,0x00,0x0C,0x00},
++    {0x3E,0x63,0x7B,0x7B,0x7B,0x03,0x1E,0x00}, {0x0C,0x1E,0x33,0x33,0x3F,0x33,0x33,0x00},
++    {0x3F,0x66,0x66,0x3E,0x66,0x66,0x3F,0x00}, {0x3C,0x66,0x03,0x03,0x03,0x66,0x3C,0x00},
++    {0x1F,0x36,0x66,0x66,0x66,0x36,0x1F,0x00}, {0x7F,0x06,0x06,0x3E,0x06,0x06,0x7F,0x00},
++    {0x7F,0x06,0x06,0x3E,0x06,0x06,0x06,0x00}, {0x3C,0x66,0x03,0x03,0x73,0x66,0x7C,0x00},
++    {0x33,0x33,0x33,0x3F,0x33,0x33,0x33,0x00}, {0x1E,0x0C,0x0C,0x0C,0x0C,0x0C,0x1E,0x00},
++    {0x78,0x30,0x30,0x30,0x33,0x33,0x1E,0x00}, {0x67,0x66,0x36,0x1E,0x36,0x66,0x67,0x00},
++    {0x06,0x06,0x06,0x06,0x06,0x06,0x7F,0x00}, {0x63,0x77,0x7F,0x7F,0x6B,0x63,0x63,0x00},
++    {0x63,0x67,0x6F,0x7B,0x73,0x63,0x63,0x00}, {0x1C,0x36,0x63,0x63,0x63,0x36,0x1C,0x00},
++    {0x3F,0x66,0x66,0x3E,0x06,0x06,0x06,0x00}, {0x1E,0x33,0x33,0x33,0x3B,0x1E,0x38,0x00},
++    {0x3F,0x66,0x66,0x3E,0x36,0x66,0x67,0x00}, {0x1E,0x33,0x07,0x0E,0x38,0x33,0x1E,0x00},
++    {0x3F,0x2D,0x0C,0x0C,0x0C,0x0C,0x1E,0x00}, {0x33,0x33,0x33,0x33,0x33,0x33,0x3F,0x00},
++    {0x33,0x33,0x33,0x33,0x33,0x1E,0x0C,0x00}, {0x63,0x63,0x63,0x6B,0x7F,0x77,0x63,0x00},
++    {0x63,0x63,0x36,0x1C,0x1C,0x36,0x63,0x00}, {0x33,0x33,0x33,0x1E,0x0C,0x0C,0x1E,0x00},
++    {0x7F,0x63,0x31,0x18,0x4C,0x66,0x7F,0x00},
++};
++
++#endif /* PSX_FONT8X8_H */
+diff --git a/runtime/include/psx_quit_prompt.h b/runtime/include/psx_quit_prompt.h
+new file mode 100644
+index 00000000..1c589596
+--- /dev/null
++++ b/runtime/include/psx_quit_prompt.h
+@@ -0,0 +1,41 @@
++#ifndef PSX_QUIT_PROMPT_H
++#define PSX_QUIT_PROMPT_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* "Quit game? Are you sure?" confirmation, drawn as a host overlay in the
++ * style of the save-state menu. Model and renderer only: the host opens it
++ * (Esc in play, or a pad chord), pauses the guest while it is open, feeds it
++ * input and performs the quit when psx_quit_prompt_input() returns 1.
++ * Emulation thread only. */
++enum PsxQuitPromptInput {
++    PSX_QUIT_PROMPT_PICK_YES,   /* left / up on the pad or keyboard */
++    PSX_QUIT_PROMPT_PICK_NO,    /* right / down */
++    PSX_QUIT_PROMPT_TOGGLE,     /* switch between Yes and No */
++    PSX_QUIT_PROMPT_ACCEPT,     /* Return / Space / Cross: act on the choice */
++    PSX_QUIT_PROMPT_CANCEL,     /* Esc / Backspace / Circle: close, keep playing */
++    PSX_QUIT_PROMPT_YES,        /* Y key: quit now */
++    PSX_QUIT_PROMPT_NO          /* N key: close, keep playing */
++};
++
++/* Opens with No selected, so a stray confirm never quits. */
++void psx_quit_prompt_open(void);
++void psx_quit_prompt_close(void);
++int  psx_quit_prompt_is_open(void);
++int  psx_quit_prompt_yes_selected(void);
++/* Returns 1 when the player confirmed the quit (the prompt is then closed),
++ * 0 otherwise. Ignored while closed. */
++int  psx_quit_prompt_input(int input);
++int  psx_quit_prompt_needs_present(void);
++/* 640x480 ARGB8888 overlay (translucent backdrop, centred box) while open. */
++int  psx_quit_prompt_overlay_image(const uint32_t **pixels, int *w, int *h);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PSX_QUIT_PROMPT_H */
+diff --git a/runtime/runtime.cmake b/runtime/runtime.cmake
+index 8f1f2ade..d5906ea7 100644
+--- a/runtime/runtime.cmake
++++ b/runtime/runtime.cmake
+@@ -485,6 +485,7 @@ set(PSXRECOMP_RUNTIME_SOURCES
+     ${PSXRECOMP_ROOT}/runtime/src/savestate.c
+     ${PSXRECOMP_ROOT}/runtime/src/video_telemetry.cpp
+     ${PSXRECOMP_ROOT}/runtime/src/psx_savestate_menu.c
++    ${PSXRECOMP_ROOT}/runtime/src/psx_quit_prompt.c
+     ${PSXRECOMP_ROOT}/runtime/src/psx_rewind.c
+     ${PSXRECOMP_ROOT}/runtime/src/host_osd.c
+     ${PSXRECOMP_ROOT}/runtime/src/psx_capture.c
+diff --git a/runtime/src/host_osd.c b/runtime/src/host_osd.c
+index b91d823e..8b4b0202 100644
+--- a/runtime/src/host_osd.c
++++ b/runtime/src/host_osd.c
+@@ -7,6 +7,7 @@
+ #include "host_osd_wrap.h"
+ #include "psx_rewind.h"
+ #include "psx_savestate_menu.h"
++#include "psx_quit_prompt.h"
+ #include "psx_host_menu.h"
+ #include "psx_sdl.h"
+ 
+@@ -473,6 +474,7 @@ int host_volume_adjust(int delta) {
+ int host_osd_needs_present(void) {
+     if (psx_rewind_needs_present()) return 1;
+     if (psx_savestate_menu_needs_present()) return 1;
++    if (psx_quit_prompt_needs_present()) return 1;
+ #if !HOST_OSD_VISUAL
+     return 0;
+ #else
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 4b2b8f5a..d8a1a29e 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -58,6 +58,7 @@ static bool s_replay_terminal_boundary;
+ #include "openxr_ready_state.h"
+ #include "psx_rewind.h"
+ #include "psx_savestate_menu.h"
++#include "psx_quit_prompt.h"
+ #include "host_osd.h"
+ #include "psx_capture.h"
+ #include "local_mouse_sdl.h"
+@@ -9261,10 +9262,30 @@ static void sample_guncon_ports(void) {
+     }
+ }
+ 
++/* Quit confirmation (psx_quit_prompt.h). Never over another host menu or
++ * the in-game overlay, in netplay, or in unattended runs; the pause loop
++ * below serves it. */
++static void quit_prompt_request(void) {
++    if (frontend_unattended() || psx_netplay_active() || savestate_menu_open ||
++        psx_rewind_is_open() || psx_runtime_menu_is_open() ||
++        psx_host_ui_capture_active() || psx_quit_prompt_is_open())
++        return;
++    psx_local_mouse_reset();
++    psx_quit_prompt_open();
++}
++
+ static void runtime_menu_poll_toggle(void) {
+     const int down = runtime_menu_chord_down();
+     if (down && !runtime_menu_chord_was && host_hotkey_input_focused() && !savestate_menu_open &&
+-        !psx_rewind_is_open()) psx_runtime_menu_open();
++        !psx_rewind_is_open()) {
++#if defined(RECOMP_LAUNCHER)
++        psx_runtime_menu_open();
++#else
++        /* No shared game menu in this build: the chord asks to quit, so a
++         * pad-only player can leave the game. */
++        quit_prompt_request();
++#endif
++    }
+     runtime_menu_chord_was = down;
+ }
+ static void runtime_menu_host_loop(void) {
+@@ -9587,6 +9608,89 @@ static void savestate_menu_host_pause_loop(void) {
+     savestate_input_guard_arm();
+ }
+ 
++static void quit_prompt_confirmed(void) {
++    psx_crash_trace_set_exit_origin("quit_prompt");
++    shutdown_runtime();
++    std::exit(0);
++}
++
++/* Freeze the guest while the quit prompt is open. Keyboard: arrows pick,
++ * Return/Space confirm, Esc/Backspace = No, Y/N direct. Pad, through the
++ * player's bindings (keyboard-as-pad included): D-pad picks, Cross confirms,
++ * Circle = No. Buttons held when it opened (the chord, a Cross press) count
++ * only after release. */
++static void quit_prompt_host_pause_loop(void) {
++    jogcon_ffb_neutral_all();
++    psx_local_mouse_begin(sdl_window, false);
++    psx_local_mouse_reset();
++    freeze_heartbeat_set_paused(1);
++    psx_sdl_audio_set_paused(sdl_audio_device, 1);
++    static const uint16_t kMask[4] = { PAD_LEFT | PAD_UP, PAD_RIGHT | PAD_DOWN,
++                                       PAD_CROSS, PAD_CIRCLE };
++    static const int kInput[4] = { PSX_QUIT_PROMPT_PICK_YES, PSX_QUIT_PROMPT_PICK_NO,
++                                   PSX_QUIT_PROMPT_ACCEPT, PSX_QUIT_PROMPT_CANCEL };
++    auto pad_down = [](uint16_t mask) {
++        uint16_t btn = pad_buttons_for(g_players[0], 1, true);
++        uint16_t host_word;
++        uint8_t host_st[4], host_lt, host_rt;
++        if (host_pad_layer(&host_word, host_st, &host_lt, &host_rt)) btn = host_word;
++        return (btn & mask) != mask ? 1 : 0;   /* active low: any bit pressed */
++    };
++    int held[4];
++    for (int i = 0; i < 4; ++i) held[i] = pad_down(kMask[i]);
++    while (psx_quit_prompt_is_open()) {
++#ifndef PSX_NO_DEBUG_TOOLS
++        debug_server_poll();
++#endif
++        SDL_Event ev;
++        while (SDL_PollEvent(&ev)) {
++            (void)psx_local_mouse_event(ev);
++            if (ev.type == SDL_QUIT) {
++                psx_crash_trace_set_exit_origin("sdl_window_close");
++                shutdown_runtime();
++                std::exit(0);
++            } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
++                refresh_player_devices();
++            } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
++                close_controller();
++                refresh_player_devices();
++            } else if (ev.type == SDL_KEYDOWN) {
++#if defined(PSX_SDL3)
++                const SDL_Keycode key = ev.key.key;
++                const int repeat = ev.key.repeat ? 1 : 0;
++#else
++                const SDL_Keycode key = ev.key.keysym.sym;
++                const int repeat = ev.key.repeat ? 1 : 0;
++#endif
++                int input = -1;
++                if (key == SDLK_ESCAPE || key == SDLK_BACKSPACE) input = PSX_QUIT_PROMPT_CANCEL;
++                else if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE)
++                    input = PSX_QUIT_PROMPT_ACCEPT;
++                else if (key == SDLK_LEFT || key == SDLK_UP) input = PSX_QUIT_PROMPT_PICK_YES;
++                else if (key == SDLK_RIGHT || key == SDLK_DOWN) input = PSX_QUIT_PROMPT_PICK_NO;
++                else if (key == SDLK_TAB) input = PSX_QUIT_PROMPT_TOGGLE;
++                else if (key == SDLK_y) input = PSX_QUIT_PROMPT_YES;
++                else if (key == SDLK_n) input = PSX_QUIT_PROMPT_NO;
++                if (input >= 0 && !repeat && psx_quit_prompt_input(input))
++                    quit_prompt_confirmed();
++            }
++        }
++        for (int i = 0; i < 4 && psx_quit_prompt_is_open(); ++i) {
++            const int down = pad_down(kMask[i]);
++            if (down && !held[i] && psx_quit_prompt_input(kInput[i]))
++                quit_prompt_confirmed();
++            held[i] = down;
++        }
++        rewind_pause_present();
++        starvation_watchdog_heartbeat();
++        SDL_Delay(8);
++    }
++    psx_sdl_audio_set_paused(sdl_audio_device, 0);
++    freeze_heartbeat_set_paused(0);
++    /* The Cross / Circle / Esc that closed it must not reach the game. */
++    savestate_input_guard_arm();
++}
++
+ /* Epilogue for netplay admit/pace AFTER all C++ RAII in the present body
+  * is destroyed — episode snap load longjmps via psx_netplay_rb_flush_resume and
+  * must not cross non-trivial destructors (UB / guest crash). */
+@@ -9793,6 +9897,12 @@ static bool drain_host_events() {
+                 netplay_soft_exit("netplay_escape");
+                 return false;
+             }
++            /* Esc in play asks to quit. Open host menus consume Esc in
++             * their own loops (it closes them), so it never gets here. */
++            if (key == SDLK_ESCAPE && !key_repeat) {
++                quit_prompt_request();
++                continue;
++            }
+ #ifndef PSX_NO_DEBUG_TOOLS
+             /* Debug-tools builds: live rendering A/B keys 0-9 (consumed). */
+             if (!key_repeat && !(mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) &&
+@@ -10640,6 +10750,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+             savestate_menu_host_pause_loop();
+         if (psx_rewind_is_open())
+             rewind_host_pause_loop();
++        if (psx_quit_prompt_is_open())
++            quit_prompt_host_pause_loop();
+         if (psx_host_pause_depth() > 0)
+             host_pause_loop();
+     } else if (g_headless && host_pad_layer(nullptr, nullptr, nullptr, nullptr)) {
+@@ -11057,6 +11169,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+                 // A hotkey acquired during pacing may open a host menu.
+                 if (savestate_menu_open) savestate_menu_host_pause_loop();
+                 if (psx_rewind_is_open()) rewind_host_pause_loop();
++                if (psx_quit_prompt_is_open()) quit_prompt_host_pause_loop();
+                 if (psx_host_pause_depth() > 0) host_pause_loop();
+                 psx_local_mouse_begin(sdl_window, !mouse_seat_configured() && local_mouse_live(override));
+             } else {
+@@ -20057,6 +20170,11 @@ int main(int argc, char** argv) {
+             if (gc.runtime.video_window_width > 0) {
+                 g_video_win_w = gc.runtime.video_window_width;
+             }
++            /* Title default window mode; settings.toml [video] fullscreen
++             * (the player's saved choice) is applied after this. */
++            if (gc.runtime.video_fullscreen >= 0) {
++                g_fullscreen = gc.runtime.video_fullscreen;
++            }
+             g_video_aa         = gc.runtime.video_antialiasing;
+             g_video_post_aa    = gc.runtime.video_antialiasing_mode;
+             g_video_bloom      = gc.runtime.video_bloom;
+@@ -23381,10 +23499,12 @@ session_reboot:
+         g_fullscreen = 0;
+     }
+     if (psx_capture_requested()) {
+-        /* The drawable must be exactly the requested size: fixed, no HiDPI. */
++        /* The drawable must be exactly the requested size: fixed, no HiDPI,
++         * and windowed even when the title or player default is fullscreen. */
+         win_flags &= ~(Uint32)SDL_WINDOW_RESIZABLE;
+         win_flags &= ~(Uint32)PSX_SDL_WINDOW_HIGH_DENSITY;
+         g_video_hidpi_window = 0;
++        g_fullscreen = 0;
+     }
+     /* Fullscreen on launch (launcher's tri-state Fullscreen control): 1 =
+      * borderless desktop fullscreen (keeps the desktop resolution, letterboxes
+diff --git a/runtime/src/psx_host_menu.c b/runtime/src/psx_host_menu.c
+index 6f38590b..1d440450 100644
+--- a/runtime/src/psx_host_menu.c
++++ b/runtime/src/psx_host_menu.c
+@@ -1,7 +1,9 @@
+ #include "psx_host_menu.h"
+ #include "psx_runtime_menu.h"
+ #include "psx_savestate_menu.h"
++#include "psx_quit_prompt.h"
+ int psx_host_menu_overlay_image(const uint32_t **pixels, int *w, int *h) {
++    if (psx_quit_prompt_overlay_image(pixels, w, h)) return 1;
+     if (psx_runtime_menu_overlay_image(pixels, w, h)) return 1;
+     return psx_savestate_menu_overlay_image(pixels, w, h);
+ }
+diff --git a/runtime/src/psx_quit_prompt.c b/runtime/src/psx_quit_prompt.c
+new file mode 100644
+index 00000000..01d9fa53
+--- /dev/null
++++ b/runtime/src/psx_quit_prompt.c
+@@ -0,0 +1,151 @@
++/* psx_quit_prompt.c - "Quit game? Are you sure?" host overlay. */
++
++#include "psx_quit_prompt.h"
++#include "psx_font8x8.h"
++
++#include <string.h>
++
++#define QP_W 640
++#define QP_H 480
++#define QP_BOX_W 384
++#define QP_BOX_H 168
++#define QP_BOX_X ((QP_W - QP_BOX_W) / 2)
++#define QP_BOX_Y ((QP_H - QP_BOX_H) / 2)
++#define QP_BTN_W 112
++#define QP_BTN_H 36
++#define QP_BTN_Y (QP_BOX_Y + 96)
++#define QP_YES_X (QP_W / 2 - 16 - QP_BTN_W)
++#define QP_NO_X  (QP_W / 2 + 16)
++
++static int s_open;
++static int s_yes;
++static int s_dirty = 1;
++static uint32_t s_image[QP_W * QP_H];
++
++static void fill_rect(int x0, int y0, int w, int h, uint32_t col)
++{
++    int x, y;
++    if (x0 < 0) { w += x0; x0 = 0; }
++    if (y0 < 0) { h += y0; y0 = 0; }
++    if (x0 + w > QP_W) w = QP_W - x0;
++    if (y0 + h > QP_H) h = QP_H - y0;
++    for (y = y0; y < y0 + h; y++)
++        for (x = x0; x < x0 + w; x++)
++            s_image[y * QP_W + x] = col;
++}
++
++static void stroke_rect(int x, int y, int w, int h, int t, uint32_t col)
++{
++    fill_rect(x, y, w, t, col);
++    fill_rect(x, y + h - t, w, t, col);
++    fill_rect(x, y, t, h, col);
++    fill_rect(x + w - t, y, t, h, col);
++}
++
++static void draw_text(int x, int y, const char *s, uint32_t col, int scale)
++{
++    for (; *s; s++, x += 8 * scale) {
++        char c = *s;
++        const uint8_t *g;
++        int gx, gy;
++        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
++        if (c < 32 || c > 90) c = '?';
++        g = PSX_FONT8X8[(int)c - 32];
++        for (gy = 0; gy < 8; gy++)
++            for (gx = 0; gx < 8; gx++)
++                if (g[gy] & (1u << gx))
++                    fill_rect(x + gx * scale, y + gy * scale, scale, scale, col);
++    }
++}
++
++static int text_w(const char *s, int scale) { return (int)strlen(s) * 8 * scale; }
++
++static void draw_centred(int y, const char *s, uint32_t col, int scale)
++{
++    draw_text((QP_W - text_w(s, scale)) / 2, y, s, col, scale);
++}
++
++static void draw_button(int x, const char *label, int selected)
++{
++    const uint32_t bg = selected ? 0xFF2B2830u : 0xFF191D27u;
++    const uint32_t fg = selected ? 0xFFFFD24Du : 0xFFB2B8C2u;
++    fill_rect(x, QP_BTN_Y, QP_BTN_W, QP_BTN_H, bg);
++    stroke_rect(x, QP_BTN_Y, QP_BTN_W, QP_BTN_H, selected ? 2 : 1,
++                selected ? 0xFFFFD24Du : 0xFF303746u);
++    draw_text(x + (QP_BTN_W - text_w(label, 2)) / 2, QP_BTN_Y + 10, label, fg, 2);
++}
++
++static void rasterize(void)
++{
++    int i;
++    for (i = 0; i < QP_W * QP_H; i++)
++        s_image[i] = 0xA0000000u;           /* dim the paused game */
++    fill_rect(QP_BOX_X, QP_BOX_Y, QP_BOX_W, QP_BOX_H, 0xFF0F1118u);
++    fill_rect(QP_BOX_X, QP_BOX_Y, QP_BOX_W, 44, 0xFF171B25u);
++    stroke_rect(QP_BOX_X, QP_BOX_Y, QP_BOX_W, QP_BOX_H, 1, 0xFF303746u);
++    draw_centred(QP_BOX_Y + 14, "QUIT GAME?", 0xFFFFD24Du, 2);
++    draw_centred(QP_BOX_Y + 62, "ARE YOU SURE?", 0xFFE2E5EBu, 1);
++    draw_button(QP_YES_X, "YES", s_yes);
++    draw_button(QP_NO_X, "NO", !s_yes);
++    draw_centred(QP_BOX_Y + QP_BOX_H - 22, "ENTER/CROSS: OK    ESC/CIRCLE: BACK",
++                 0xFF7F8796u, 1);
++    s_dirty = 0;
++}
++
++void psx_quit_prompt_open(void)
++{
++    s_open = 1;
++    s_yes = 0;
++    s_dirty = 1;
++}
++
++void psx_quit_prompt_close(void)
++{
++    s_open = 0;
++    s_dirty = 1;
++}
++
++int psx_quit_prompt_is_open(void) { return s_open; }
++int psx_quit_prompt_yes_selected(void) { return s_open && s_yes; }
++
++int psx_quit_prompt_input(int input)
++{
++    if (!s_open) return 0;
++    switch (input) {
++    case PSX_QUIT_PROMPT_PICK_YES: s_yes = 1; break;
++    case PSX_QUIT_PROMPT_PICK_NO:  s_yes = 0; break;
++    case PSX_QUIT_PROMPT_TOGGLE:   s_yes = !s_yes; break;
++    case PSX_QUIT_PROMPT_ACCEPT:
++        if (s_yes) { psx_quit_prompt_close(); return 1; }
++        psx_quit_prompt_close();
++        return 0;
++    case PSX_QUIT_PROMPT_YES:
++        psx_quit_prompt_close();
++        return 1;
++    case PSX_QUIT_PROMPT_CANCEL:
++    case PSX_QUIT_PROMPT_NO:
++        psx_quit_prompt_close();
++        return 0;
++    default:
++        return 0;
++    }
++    s_dirty = 1;
++    return 0;
++}
++
++int psx_quit_prompt_needs_present(void) { return s_open; }
++
++int psx_quit_prompt_overlay_image(const uint32_t **pixels, int *w, int *h)
++{
++    if (!s_open) {
++        if (pixels) *pixels = NULL;
++        if (w) *w = 0;
++        if (h) *h = 0;
++        return 0;
++    }
++    if (s_dirty) rasterize();
++    if (pixels) *pixels = s_image;
++    if (w) *w = QP_W;
++    if (h) *h = QP_H;
++    return 1;
++}
+diff --git a/runtime/src/psx_savestate_menu.c b/runtime/src/psx_savestate_menu.c
+index 2feded6d..5a66cf75 100644
+--- a/runtime/src/psx_savestate_menu.c
++++ b/runtime/src/psx_savestate_menu.c
+@@ -1,6 +1,7 @@
+ /* psx_savestate_menu.c - full-screen user save-state slot browser. */
+ 
+ #include "psx_savestate_menu.h"
++#include "psx_font8x8.h"
+ 
+ #include "host_keymap.h"
+ #include "savestate.h"
+@@ -20,39 +21,6 @@
+ #define SSM_THUMB_W 136
+ #define SSM_THUMB_H 102
+ 
+-/* Public-domain 8x8 ASCII 32..90 subset from font8x8_basic. */
+-static const uint8_t FONT8[59][8] = {
+-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
+-    {0x36,0x36,0x00,0x00,0x00,0x00,0x00,0x00}, {0x36,0x36,0x7F,0x36,0x7F,0x36,0x36,0x00},
+-    {0x0C,0x3E,0x03,0x1E,0x30,0x1F,0x0C,0x00}, {0x00,0x63,0x33,0x18,0x0C,0x66,0x63,0x00},
+-    {0x1C,0x36,0x1C,0x6E,0x3B,0x33,0x6E,0x00}, {0x06,0x06,0x03,0x00,0x00,0x00,0x00,0x00},
+-    {0x18,0x0C,0x06,0x06,0x06,0x0C,0x18,0x00}, {0x06,0x0C,0x18,0x18,0x18,0x0C,0x06,0x00},
+-    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00}, {0x00,0x0C,0x0C,0x3F,0x0C,0x0C,0x00,0x00},
+-    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C,0x06}, {0x00,0x00,0x00,0x3F,0x00,0x00,0x00,0x00},
+-    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C,0x00}, {0x60,0x30,0x18,0x0C,0x06,0x03,0x01,0x00},
+-    {0x3E,0x63,0x73,0x7B,0x6F,0x67,0x3E,0x00}, {0x0C,0x0E,0x0C,0x0C,0x0C,0x0C,0x3F,0x00},
+-    {0x1E,0x33,0x30,0x1C,0x06,0x33,0x3F,0x00}, {0x1E,0x33,0x30,0x1C,0x30,0x33,0x1E,0x00},
+-    {0x38,0x3C,0x36,0x33,0x7F,0x30,0x78,0x00}, {0x3F,0x03,0x1F,0x30,0x30,0x33,0x1E,0x00},
+-    {0x1C,0x06,0x03,0x1F,0x33,0x33,0x1E,0x00}, {0x3F,0x33,0x30,0x18,0x0C,0x0C,0x0C,0x00},
+-    {0x1E,0x33,0x33,0x1E,0x33,0x33,0x1E,0x00}, {0x1E,0x33,0x33,0x3E,0x30,0x18,0x0E,0x00},
+-    {0x00,0x0C,0x0C,0x00,0x00,0x0C,0x0C,0x00}, {0x00,0x0C,0x0C,0x00,0x00,0x0C,0x0C,0x06},
+-    {0x18,0x0C,0x06,0x03,0x06,0x0C,0x18,0x00}, {0x00,0x00,0x3F,0x00,0x00,0x3F,0x00,0x00},
+-    {0x06,0x0C,0x18,0x30,0x18,0x0C,0x06,0x00}, {0x1E,0x33,0x30,0x18,0x0C,0x00,0x0C,0x00},
+-    {0x3E,0x63,0x7B,0x7B,0x7B,0x03,0x1E,0x00}, {0x0C,0x1E,0x33,0x33,0x3F,0x33,0x33,0x00},
+-    {0x3F,0x66,0x66,0x3E,0x66,0x66,0x3F,0x00}, {0x3C,0x66,0x03,0x03,0x03,0x66,0x3C,0x00},
+-    {0x1F,0x36,0x66,0x66,0x66,0x36,0x1F,0x00}, {0x7F,0x06,0x06,0x3E,0x06,0x06,0x7F,0x00},
+-    {0x7F,0x06,0x06,0x3E,0x06,0x06,0x06,0x00}, {0x3C,0x66,0x03,0x03,0x73,0x66,0x7C,0x00},
+-    {0x33,0x33,0x33,0x3F,0x33,0x33,0x33,0x00}, {0x1E,0x0C,0x0C,0x0C,0x0C,0x0C,0x1E,0x00},
+-    {0x78,0x30,0x30,0x30,0x33,0x33,0x1E,0x00}, {0x67,0x66,0x36,0x1E,0x36,0x66,0x67,0x00},
+-    {0x06,0x06,0x06,0x06,0x06,0x06,0x7F,0x00}, {0x63,0x77,0x7F,0x7F,0x6B,0x63,0x63,0x00},
+-    {0x63,0x67,0x6F,0x7B,0x73,0x63,0x63,0x00}, {0x1C,0x36,0x63,0x63,0x63,0x36,0x1C,0x00},
+-    {0x3F,0x66,0x66,0x3E,0x06,0x06,0x06,0x00}, {0x1E,0x33,0x33,0x33,0x3B,0x1E,0x38,0x00},
+-    {0x3F,0x66,0x66,0x3E,0x36,0x66,0x67,0x00}, {0x1E,0x33,0x07,0x0E,0x38,0x33,0x1E,0x00},
+-    {0x3F,0x2D,0x0C,0x0C,0x0C,0x0C,0x1E,0x00}, {0x33,0x33,0x33,0x33,0x33,0x33,0x3F,0x00},
+-    {0x33,0x33,0x33,0x33,0x33,0x1E,0x0C,0x00}, {0x63,0x63,0x63,0x6B,0x7F,0x77,0x63,0x00},
+-    {0x63,0x63,0x36,0x1C,0x1C,0x36,0x63,0x00}, {0x33,0x33,0x33,0x1E,0x0C,0x0C,0x1E,0x00},
+-    {0x7F,0x63,0x31,0x18,0x4C,0x66,0x7F,0x00},
+-};
+ 
+ static int s_open;
+ static int s_selected;
+@@ -152,7 +120,7 @@ static void draw_char(uint32_t *dst, int x0, int y0, char c,
+     const uint8_t *g;
+     if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+     if (c < 32 || c > 90) c = '?';
+-    g = FONT8[(int)c - 32];
++    g = PSX_FONT8X8[(int)c - 32];
+     for (y = 0; y < 8; y++) {
+         uint8_t row = g[y];
+         for (x = 0; x < 8; x++) {
+diff --git a/runtime/tests/test_host_osd_diagnostics.c b/runtime/tests/test_host_osd_diagnostics.c
+index 9f83f2f5..8b9bfe93 100644
+--- a/runtime/tests/test_host_osd_diagnostics.c
++++ b/runtime/tests/test_host_osd_diagnostics.c
+@@ -4,6 +4,7 @@
+ #include <string.h>
+ int psx_rewind_needs_present(void) {return 0;}
+ int psx_savestate_menu_needs_present(void) {return 0;}
++int psx_quit_prompt_needs_present(void) {return 0;}
+ #define CHECK(x) do {if(!(x)) {fprintf(stderr,"line %d: %s\n",__LINE__,#x);return 1;}} while(0)
+ int main(void) {
+     const uint32_t *pixels;int w,h;
+diff --git a/runtime/tests/test_quit_prompt.c b/runtime/tests/test_quit_prompt.c
+new file mode 100644
+index 00000000..867cc3e5
+--- /dev/null
++++ b/runtime/tests/test_quit_prompt.c
+@@ -0,0 +1,55 @@
++/* Quit prompt model and overlay (psx_quit_prompt.h). */
++#include "psx_quit_prompt.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++
++static int failures;
++#define CHECK(c, msg) do { if (!(c)) { printf("FAIL: %s\n", msg); failures++; } } while (0)
++
++int main(void)
++{
++    const uint32_t *px = NULL;
++    int w = -1, h = -1;
++
++    CHECK(!psx_quit_prompt_is_open(), "starts closed");
++    CHECK(!psx_quit_prompt_overlay_image(&px, &w, &h) && !px && !w && !h,
++          "no overlay while closed");
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_YES), "input ignored while closed");
++
++    psx_quit_prompt_open();
++    CHECK(psx_quit_prompt_is_open() && psx_quit_prompt_needs_present(), "opens");
++    CHECK(!psx_quit_prompt_yes_selected(), "No is selected on open");
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_ACCEPT) && !psx_quit_prompt_is_open(),
++          "confirming the default (No) closes without quitting");
++
++    psx_quit_prompt_open();
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_PICK_YES) && psx_quit_prompt_yes_selected(),
++          "pick Yes");
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_PICK_NO) && !psx_quit_prompt_yes_selected(),
++          "pick No");
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_TOGGLE) && psx_quit_prompt_yes_selected(),
++          "toggle to Yes");
++    CHECK(psx_quit_prompt_overlay_image(&px, &w, &h) && px && w == 640 && h == 480,
++          "640x480 overlay while open");
++    CHECK((px[0] >> 24) != 0xFFu && (px[0] >> 24) != 0u, "translucent backdrop");
++    CHECK(px[240 * 640 + 320] >> 24 == 0xFFu, "opaque box in the centre");
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_CANCEL) && !psx_quit_prompt_is_open(),
++          "cancel closes without quitting, even with Yes selected");
++
++    psx_quit_prompt_open();
++    CHECK(!psx_quit_prompt_yes_selected(), "reopening resets to No");
++    psx_quit_prompt_input(PSX_QUIT_PROMPT_PICK_YES);
++    CHECK(psx_quit_prompt_input(PSX_QUIT_PROMPT_ACCEPT) && !psx_quit_prompt_is_open(),
++          "confirming Yes quits and closes");
++
++    psx_quit_prompt_open();
++    CHECK(psx_quit_prompt_input(PSX_QUIT_PROMPT_YES), "Y quits directly");
++    psx_quit_prompt_open();
++    CHECK(!psx_quit_prompt_input(PSX_QUIT_PROMPT_NO) && !psx_quit_prompt_is_open(),
++          "N closes");
++
++    if (failures) return EXIT_FAILURE;
++    printf("quit_prompt_test: all checks passed\n");
++    return EXIT_SUCCESS;
++}

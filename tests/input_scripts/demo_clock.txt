@@ -1,0 +1,9 @@
+# Attract demo match clock rate: language select (American), then no input.
+# FEND idles on the main menu for ~30 s and starts the DEMO MODE match (GAME.EXE,
+# CPU vs CPU, so play runs continuously, unlike match_clock.txt where the idle 1UP
+# side stalls at kickoff). Measure with `tools/dbgtrace.py frames` on the debug build,
+# compare with `tools/ds_refclock.py --no-press` in DuckStation (same input).
+# Run with PSX_OVERLAY_AUTOCOMPILE_OFF=1 for byte-reproducible results.
+# Run through tools/scripted_run.py: fresh blank memory cards, never saves/ (W5).
+4500 CROSS
+4506 -

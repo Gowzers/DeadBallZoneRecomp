@@ -1,0 +1,478 @@
+From 85420f806962a6f0640b446fcc510c4e62eb3ceb Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 02/11] AOT prepared files: add the rnc_propack method (RNC
+ ProPack method 2)
+
+Many titles ship their executable or overlays RNC-packed. tools/rnc_propack.py
+decodes method 2 from bytes only (18-byte header, both CRC-16s checked,
+consumed = 18 + packed size; method 1 and encrypted streams rejected), and
+prepared_files registers it as 'rnc_propack' with no extra keys.
+
+tools/tests/test_rnc_propack.py encodes invented streams covering every
+command (literals, 2/3/4-8/long matches, literal runs, end of chunk), every
+match-offset width up to 4096 and overlapping copies, the fail-closed cases,
+and the prepared-file integration. Registered with the other tools/tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/AOT_SHARDING.md            |   5 +
+ recompiler/CMakeLists.txt       |   1 +
+ tools/prepared_files.py         |  12 +-
+ tools/rnc_propack.py            | 158 +++++++++++++++++++++++
+ tools/tests/test_rnc_propack.py | 217 ++++++++++++++++++++++++++++++++
+ 5 files changed, 392 insertions(+), 1 deletion(-)
+ create mode 100644 tools/rnc_propack.py
+ create mode 100644 tools/tests/test_rnc_propack.py
+
+diff --git a/docs/AOT_SHARDING.md b/docs/AOT_SHARDING.md
+index 4a23127c..925e9db4 100644
+--- a/docs/AOT_SHARDING.md
++++ b/docs/AOT_SHARDING.md
+@@ -177,6 +177,11 @@ Methods: `bpe_container` (`tools/bpe_container.py`): block-wise byte-pair
+ expansion, `u32 size, u32 magic, {u32 block size, pair table, symbols}*, 0`. The
+ magic is a required parameter.
+ 
++`rnc_propack` (`tools/rnc_propack.py`): RNC ProPack method 2, the 18-byte
++`"RNC\x02"` header (unpacked/packed sizes and CRC-16s) plus the packed stream. No
++extra parameters; both CRCs are checked and `consumed` is `18 + packed size`.
++Method 1 and encrypted streams are rejected.
++
+ A packed image is rarely all code (its BSS, tables and replaced overlay area are
+ data). Use `fixed_address_extents` on the prepared file to name only the code runs,
+ each with its `sha256`, so data is never a producer: a data run decoded as code
+diff --git a/recompiler/CMakeLists.txt b/recompiler/CMakeLists.txt
+index 00ea8e14..268cf9ea 100644
+--- a/recompiler/CMakeLists.txt
++++ b/recompiler/CMakeLists.txt
+@@ -1468,6 +1468,7 @@ if(BUILD_TESTING)
+                 pad_delivery
+                 pad_trace
+                 psx_chd
++                rnc_propack
+                 sbi_registry
+                 static_fragment_variant_keys)
+             add_test(
+diff --git a/tools/prepared_files.py b/tools/prepared_files.py
+index 33ef9410..669c8ea1 100644
+--- a/tools/prepared_files.py
++++ b/tools/prepared_files.py
+@@ -28,10 +28,15 @@ Exactly one candidate must exist on the disc being read.
+ 
+ Methods are decoders over bytes only; they never see a path, the disc, or the
+ profile's other sections.
++
++    bpe_container   block-wise byte-pair expansion (tools/bpe_container.py); `magic`
++    rnc_propack     RNC ProPack method 2 (tools/rnc_propack.py); no extra keys,
++                    both header CRCs are checked, consumed = 18 + packed size
+ """
+ import hashlib
+ 
+ import bpe_container
++import rnc_propack
+ 
+ 
+ class PreparedError(ValueError):
+@@ -46,9 +51,14 @@ def _bpe_container(data, spec):
+     return bpe_container.decode(data, magic=number(spec['magic']), offset=0)
+ 
+ 
++def _rnc_propack(data, spec):
++    return rnc_propack.decode(data)
++
++
+ # method -> (decoder(data_from_source_offset, spec) -> (output, consumed),
+ #            keys the spec must declare beyond the common ones)
+-METHODS = {'bpe_container': (_bpe_container, ('magic',))}
++METHODS = {'bpe_container': (_bpe_container, ('magic',)),
++           'rnc_propack': (_rnc_propack, ())}
+ COMMON_KEYS = ('name', 'method', 'source', 'consumed', 'source_sha256', 'size', 'sha256')
+ 
+ 
+diff --git a/tools/rnc_propack.py b/tools/rnc_propack.py
+new file mode 100644
+index 00000000..98da4d8d
+--- /dev/null
++++ b/tools/rnc_propack.py
+@@ -0,0 +1,158 @@
++"""Rob Northen Compression (RNC ProPack) packed files, method 2.
++
++Many PlayStation (and Amiga/DOS) titles store executables and data with RNC
++ProPack. A packed file is an 18-byte big-endian header followed by the packed
++stream:
++
++    0   "RNC" + method byte        (1 or 2; only method 2 is decoded here)
++    4   u32 unpacked size
++    8   u32 packed size            (stream bytes after the header)
++    12  u16 CRC-16 of the unpacked data
++    14  u16 CRC-16 of the packed stream
++    16  u8  leeway, u8 chunk count (informational)
++
++CRC-16 is the reflected 0xA001 polynomial (CRC-16/ARC), initial value 0.
++
++Method-2 stream: control bits are read most-significant first, one byte at a
++time, from the same byte stream that literal bytes and match-offset low bytes are
++read from (a new control byte is fetched at the moment a bit is needed and none
++remain). Two bits are skipped first (the "locked" flag and the "encrypted" flag;
++encrypted streams are rejected). Then, until the unpacked size is reached:
++
++    0               literal: copy one stream byte
++    10  count       count from `n4 [x]` (4..8) and a match offset;
++                    count 9 instead means a literal run of (4 bits << 2) + 12 bytes
++    110             match of 2 bytes, offset = next stream byte + 1
++    1110            match of 3 bytes, match offset follows
++    1111 byte       byte == 0: end of chunk (one more bit: "more chunks" flag)
++                    else match of byte + 8 bytes, match offset follows
++
++A match offset is a high part H (0..15) coded in 1-6 bits, then a stream byte:
++offset = (H << 8 | byte) + 1, copied byte by byte (copies may overlap).
++
++decode(data) returns (unpacked bytes, consumed) where consumed = 18 + packed
++size, and checks both CRCs. It reads only bytes; it knows nothing of discs.
++"""
++import struct
++
++HEADER_SIZE = 18
++
++
++class RncError(ValueError):
++    """Not a decodable RNC method-2 file, or its CRCs do not match."""
++
++
++def _crc_table():
++    table = []
++    for i in range(256):
++        c = i
++        for _ in range(8):
++            c = (c >> 1) ^ 0xA001 if c & 1 else c >> 1
++        table.append(c)
++    return table
++
++
++_CRC = _crc_table()
++
++
++def crc16(data):
++    crc = 0
++    for b in data:
++        crc = _CRC[(crc ^ b) & 0xFF] ^ (crc >> 8)
++    return crc
++
++
++def header(data):
++    """(method, unpacked size, packed size, unpacked crc, packed crc)."""
++    if len(data) < HEADER_SIZE or data[:3] != b"RNC":
++        raise RncError("missing RNC signature")
++    usize, psize, ucrc, pcrc = struct.unpack_from(">IIHH", data, 4)
++    return data[3], usize, psize, ucrc, pcrc
++
++
++def decode(data):
++    method, usize, psize, ucrc, pcrc = header(data)
++    if method != 2:
++        raise RncError(f"unsupported RNC method {method}")
++    src = data[HEADER_SIZE:HEADER_SIZE + psize]
++    if len(src) != psize:
++        raise RncError("packed stream truncated")
++    if crc16(src) != pcrc:
++        raise RncError("packed CRC mismatch")
++
++    pos = 0
++    bitbuf = 0
++    bitcnt = 0
++    out = bytearray()
++
++    def byte():
++        nonlocal pos
++        if pos >= psize:
++            raise RncError("read past the packed stream")
++        b = src[pos]
++        pos += 1
++        return b
++
++    def bit():
++        nonlocal bitbuf, bitcnt
++        if not bitcnt:
++            bitbuf = byte()
++            bitcnt = 8
++        r = (bitbuf >> 7) & 1
++        bitbuf = (bitbuf << 1) & 0xFF
++        bitcnt -= 1
++        return r
++
++    def match_offset():
++        high = 0
++        if bit():
++            high = bit()
++            if bit():
++                high = ((high << 1) | bit()) | 4
++                if not bit():
++                    high = (high << 1) | bit()
++            elif not high:
++                high = bit() + 2
++        return ((high << 8) | byte()) + 1
++
++    def copy(count, offset):
++        if offset > len(out):
++            raise RncError(f"match offset {offset} before the start of the output")
++        start = len(out) - offset
++        for i in range(count):
++            out.append(out[start + i])
++
++    bit()  # locked flag (informational)
++    if bit():
++        raise RncError("encrypted RNC stream (needs a key)")
++
++    while len(out) < usize:
++        if not bit():
++            out.append(byte())
++        elif bit():                    # 11
++            if bit():                  # 111
++                if bit():              # 1111
++                    count = byte() + 8
++                    if count == 8:     # end of chunk
++                        bit()          # more-chunks flag; the size decides
++                        continue
++                else:                  # 1110
++                    count = 3
++                copy(count, match_offset())
++            else:                      # 110
++                copy(2, byte() + 1)
++        else:                          # 10
++            count = bit() + 4
++            if bit():
++                count = ((count - 1) << 1) + bit()
++            if count != 9:
++                copy(count, match_offset())
++            else:
++                for _ in range((((bit() << 3) | (bit() << 2) | (bit() << 1) | bit()) << 2) + 12):
++                    out.append(byte())
++
++    if len(out) != usize:
++        raise RncError(f"decoded {len(out)} bytes, header says {usize}")
++    if crc16(out) != ucrc:
++        raise RncError("unpacked CRC mismatch")
++    return bytes(out), HEADER_SIZE + psize
+diff --git a/tools/tests/test_rnc_propack.py b/tools/tests/test_rnc_propack.py
+new file mode 100644
+index 00000000..ad08eb1f
+--- /dev/null
++++ b/tools/tests/test_rnc_propack.py
+@@ -0,0 +1,217 @@
++"""RNC ProPack method-2 decoder contract on invented bytes; no game data."""
++import hashlib
++import struct
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import prepared_files
++import rnc_propack
++from rnc_propack import RncError, crc16, decode
++
++
++class Stream:
++    """Writes a method-2 stream in exactly the order the decoder reads it: a new
++    control byte is reserved at the current end of the stream when a bit is needed
++    and the previous control byte is full; literal/offset bytes are appended."""
++
++    def __init__(self):
++        self.out = bytearray()
++        self.ctrl = None      # index of the control byte being filled
++        self.used = 8
++
++    def bit(self, b):
++        if self.used == 8:
++            self.ctrl = len(self.out)
++            self.out.append(0)
++            self.used = 0
++        if b:
++            self.out[self.ctrl] |= 0x80 >> self.used
++        self.used += 1
++
++    def bits(self, value, n):
++        for i in reversed(range(n)):
++            self.bit((value >> i) & 1)
++
++    def byte(self, b):
++        self.out.append(b)
++
++    def offset(self, off):
++        """Encode a match offset (1..4096)."""
++        v = off - 1
++        high, low = v >> 8, v & 0xFF
++        if high == 0:
++            self.bit(0)
++        elif high == 1:
++            self.bits(0b110, 3)
++        elif high in (2, 3):
++            self.bits(0b100, 3)
++            self.bit(high - 2)
++        elif 4 <= high <= 7:
++            self.bit(1)
++            self.bit((high - 4) >> 1)
++            self.bit(1)
++            self.bit((high - 4) & 1)
++            self.bit(1)
++        else:  # 8..15
++            h = high >> 1
++            self.bit(1)
++            self.bit((h - 4) >> 1)
++            self.bit(1)
++            self.bit((h - 4) & 1)
++            self.bit(0)
++            self.bit(high & 1)
++        self.byte(low)
++
++
++def encode(commands):
++    """commands: ('lit', b) | ('match', count, offset) | ('run', bytes) | ('end', more)
++    Returns (packed stream, expected output)."""
++    s = Stream()
++    s.bit(0)  # locked
++    s.bit(0)  # not encrypted
++    out = bytearray()
++    for cmd in commands:
++        kind = cmd[0]
++        if kind == 'lit':
++            s.bit(0)
++            s.byte(cmd[1])
++            out.append(cmd[1])
++        elif kind == 'match':
++            count, off = cmd[1], cmd[2]
++            if count == 2:
++                assert off <= 256
++                s.bits(0b110, 3)
++                s.byte(off - 1)
++            elif count == 3:
++                s.bits(0b1110, 4)
++                s.offset(off)
++            elif 4 <= count <= 8:
++                s.bits(0b10, 2)
++                if count in (4, 5):
++                    s.bit(count - 4)
++                    s.bit(0)
++                else:  # 6,7,8 -> x=0: 6+y, x=1: 8+y
++                    x, y = (0, count - 6) if count < 8 else (1, 0)
++                    s.bit(x)
++                    s.bit(1)
++                    s.bit(y)
++                s.offset(off)
++            else:  # 9..263
++                s.bits(0b1111, 4)
++                s.byte(count - 8)
++                s.offset(off)
++            start = len(out) - off
++            for i in range(count):
++                out.append(out[start + i])
++        elif kind == 'run':
++            data = cmd[1]
++            n = (len(data) - 12) // 4
++            assert len(data) == n * 4 + 12 and 0 <= n <= 15
++            s.bits(0b10, 2)
++            s.bits(0b111, 3)   # count 9
++            s.bits(n, 4)
++            for b in data:
++                s.byte(b)
++            out.extend(data)
++        elif kind == 'end':
++            s.bits(0b1111, 4)
++            s.byte(0)
++            s.bit(cmd[1])
++    return bytes(s.out), bytes(out)
++
++
++def packed_file(stream, expected, method=2):
++    head = b"RNC" + bytes([method]) + struct.pack(
++        ">IIHH", len(expected), len(stream), crc16(expected), crc16(stream)) + b"\x00\x01"
++    return head + stream
++
++
++ALL_PATHS = (
++    [('lit', b) for b in b"ABCDEFGHIJKLMNOP"] +
++    [('match', 2, 1), ('match', 3, 4), ('match', 4, 2), ('match', 5, 7), ('match', 6, 16),
++     ('match', 7, 3), ('match', 8, 9), ('match', 9, 5), ('match', 40, 20)] +
++    [('run', bytes(range(100, 112))), ('run', bytes(range(28)))] +
++    [('end', 1)] +
++    [('lit', b) for b in bytes(range(256)) * 17] +          # >4 KiB of history
++    [('match', 3, 300), ('match', 4, 600), ('match', 5, 1000), ('match', 6, 1200),
++     ('match', 8, 1800), ('match', 9, 2100), ('match', 12, 3000), ('match', 20, 4096)]
++)
++
++
++class RncDecodeTest(unittest.TestCase):
++    def test_every_command_and_offset_width(self):
++        stream, expected = encode(ALL_PATHS)
++        data = packed_file(stream, expected)
++        out, consumed = decode(data + b"trailing bytes are not consumed")
++        self.assertEqual(out, expected)
++        self.assertEqual(consumed, 18 + len(stream))
++
++    def test_overlapping_match_repeats(self):
++        stream, expected = encode([('lit', 0x41), ('lit', 0x42), ('match', 9, 2)])
++        self.assertEqual(decode(packed_file(stream, expected))[0], b"AB" * 5 + b"A")
++
++    def test_fails_closed(self):
++        stream, expected = encode(ALL_PATHS[:30])
++        good = packed_file(stream, expected)
++        bad_packed = bytearray(good)
++        bad_packed[-1] ^= 0xFF
++        cases = [
++            (b"XYZ" + good[3:], "signature"),
++            (packed_file(stream, expected, method=1), "method 1"),
++            (good[:-1], "truncated"),
++            (bytes(bad_packed), "packed CRC"),
++            (good[:12] + struct.pack(">H", crc16(expected) ^ 1) + good[14:], "unpacked CRC"),
++        ]
++        for data, why in cases:
++            with self.subTest(why=why), self.assertRaises(RncError):
++                decode(data)
++        enc = Stream()
++        enc.bit(0)
++        enc.bit(1)  # encrypted
++        with self.assertRaisesRegex(RncError, "encrypted"):
++            decode(packed_file(bytes(enc.out), b"x"))
++
++    def test_match_before_start_is_rejected(self):
++        stream, expected = encode([('lit', 1)])
++        s = Stream()
++        s.bit(0)
++        s.bit(0)
++        s.bits(0b110, 3)
++        s.byte(5)  # offset 6 with only 0 bytes of history
++        fake = bytes(s.out)
++        with self.assertRaisesRegex(RncError, "before the start"):
++            decode(b"RNC\x02" + struct.pack(">IIHH", 2, len(fake), 0, crc16(fake)) + b"\0\0" + fake)
++
++
++class FakeDisc:
++    def __init__(self, files):
++        self.files = {k.upper(): v for k, v in files.items()}
++
++    def read(self, name):
++        return self.files[name.upper()]
++
++
++class RncPreparedFileTest(unittest.TestCase):
++    def test_prepared_file_method(self):
++        stream, expected = encode(ALL_PATHS)
++        packed = packed_file(stream, expected)
++        disc = FakeDisc({"DATA/PACKED.PAK": b"\0" * 16 + packed})
++        spec = dict(name="PREPARED/UNPACKED", method="rnc_propack",
++                    source={"file": "DATA/PACKED.PAK", "file_offset": "0x10"},
++                    consumed=hex(len(packed)),
++                    source_sha256=hashlib.sha256(packed).hexdigest(),
++                    size=hex(len(expected)), sha256=hashlib.sha256(expected).hexdigest())
++        view = prepared_files.prepare(disc, {"prepared_files": [spec]})
++        self.assertEqual(view.read("prepared/unpacked"), expected)
++        self.assertEqual(view.receipts[0]["method"], "rnc_propack")
++        with self.assertRaisesRegex(prepared_files.PreparedError, "decoded bytes changed"):
++            prepared_files.prepare(disc, {"prepared_files": [dict(spec, sha256="0" * 64)]})
++        corrupt = FakeDisc({"DATA/PACKED.PAK": b"\0" * 16 + packed[:-1] + b"\x00"})
++        with self.assertRaisesRegex(prepared_files.PreparedError, "does not decode"):
++            prepared_files.prepare(corrupt, {"prepared_files": [spec]})
++
++
++if __name__ == "__main__":
++    unittest.main()

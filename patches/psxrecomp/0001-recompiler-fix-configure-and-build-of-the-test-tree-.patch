@@ -1,0 +1,55 @@
+From 14e341df0e50d6f1d0111730057b663d064f764c Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 21:58:54 -0600
+Subject: [PATCH 01/11] recompiler: fix configure and build of the test tree on
+ Linux
+
+- Register tools/tests/test_audited_region_cache.py and
+  tools/tests/test_debug_transport.py with add_test(). Both are pure unit
+  tests that pass; without registration the orphan-test guard in
+  runtime/check_test_registration.cmake fails configure.
+- Link disc_identity_test with recomp-mod-core::core: psx_sha256.c now
+  forwards to the shared rmod_sha256_* primitive, and psx_sha256.h
+  includes <recomp_mod/sha256.h>.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ recompiler/CMakeLists.txt | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/recompiler/CMakeLists.txt b/recompiler/CMakeLists.txt
+index 7cca2026..00ea8e14 100644
+--- a/recompiler/CMakeLists.txt
++++ b/recompiler/CMakeLists.txt
+@@ -399,7 +399,8 @@ if(BUILD_TESTING)
+         target_compile_options(disc_identity_test PRIVATE
+             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
+             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
+-        target_link_libraries(disc_identity_test PRIVATE chdr-static)
++        # psx_sha256.c forwards to the shared rmod_sha256_* primitive.
++        target_link_libraries(disc_identity_test PRIVATE chdr-static recomp-mod-core::core)
+         include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/psx_sha256_file.cmake")
+         psxrecomp_sha256_file(disc_identity_test)
+         add_test(NAME disc_identity_test COMMAND disc_identity_test)
+@@ -1138,6 +1139,21 @@ if(BUILD_TESTING)
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/test_enrich_overlay_captures.py
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
++        # Regional release staging: an audited AOT cache is staged only when
++        # its receipt matches the game id, guards and the runtime flavor's
++        # cache tag. Pure unit test with mocks; needs no built target.
++        add_test(
++            NAME audited_region_cache
++            COMMAND ${Python3_EXECUTABLE}
++                    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/test_audited_region_cache.py
++            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
++        # Wire contract of tools/debug_transport.py (title debug scenarios),
++        # exercised against a loopback socket server. Needs no built target.
++        add_test(
++            NAME debug_transport
++            COMMAND ${Python3_EXECUTABLE}
++                    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/tests/test_debug_transport.py
++            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
+         # A walk root is a hard cap: a root inside another function splits it
+         # and still passes every audit. The classifier's no-split guard, the
+         # image-local enrichment proof, the recompiler's own guard on explicit
