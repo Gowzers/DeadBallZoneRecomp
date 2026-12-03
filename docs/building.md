@@ -4,11 +4,16 @@ The build has three stages, all run by `tools/build_local.py`:
 
 1. **Verify** the disc (`psxrecomp_cli.py verify-disc`): size, MD5, SHA-1 and CRC32
    of the data track against `game.toml [prepare_disc]`. A mismatch stops here.
-2. **Generate** (`psxrecomp_cli.py generate`): builds the recompiler, extracts the boot
-   executable from your disc, translates it to C, unpacks `GAME.PAK` (RNC ProPack) and
+2. **Prepare**: reads the boot executable (`SLUS_006.58`) and `SYSTEM.CNF` from your
+   disc into `prepared_disc/`, and writes `prepared_disc/<name>.cue`, a copy of your
+   cue whose `FILE` line points back at your `.bin` in `disc/`. The game finds your
+   disc through it. **`disc/` is only read**: nothing there is created, renamed or
+   rewritten, so your dump stays exactly as you copied it.
+3. **Generate** (`psxrecomp_cli.py generate`): builds the recompiler, translates the
+   boot executable to C, unpacks `GAME.PAK` (RNC ProPack) and
    translates the front end and in-game executables into a static overlay unit
    (`aot/overlays.json`). Output: `generated/` (about 120 MB of C, never committed).
-3. **Compile** (CMake + Ninja): the runtime, the recompiled OpenBIOS, our plugins and
+4. **Compile** (CMake + Ninja): the runtime, the recompiled OpenBIOS, our plugins and
    the generated C into `build-release/Dead_Ball_Zone(.exe)`.
 
 The game runs from `build-release/`. Settings, key bindings and memory cards live
@@ -32,13 +37,17 @@ Ninja 1.13, Python 3.14.
    ```
    git clone -c core.autocrlf=false -c core.eol=lf --recursive https://github.com/Gowzers/DeadBallZoneRecomp.git
    cd DeadBallZoneRecomp
-   git submodule foreach --recursive 'git config core.autocrlf false; git config core.eol lf'
    ```
    If you cloned without `--recursive`: `git submodule update --init --recursive`.
-5. Copy your `.cue` and `.bin` into `disc/`.
+   The clone is in your MSYS2 home folder, e.g.
+   `C:\msys64\home\<your user name>\DeadBallZoneRecomp`; `explorer .` opens it.
+5. Copy your `.cue` and `.bin` into the `disc` folder (it holds a `README.txt`; leave
+   it there or delete it, the build ignores it).
 6. `python tools/build_local.py`
 
-Expect 10–30 minutes on a 4–8 core machine; most of it is compiling the generated C.
+About 4 minutes on a 28-thread desktop (verify 1 s, generate 40 s, configure 1 min,
+compile 2 min), 10–30 minutes on a 4–8 core machine; most of it is compiling the
+generated C.
 The exe needs no MSYS2 DLLs: it imports only Windows system libraries.
 
 ## Linux
@@ -71,7 +80,9 @@ sound. Then: `python3 tools/build_local.py`.
 
 The script never downloads a compiler: it uses the CMake, Ninja and C/C++ compiler on
 your PATH. It refuses to run if `disc/` is missing, if more than one `.cue` is there
-and `--disc` is not given, or if the submodule is not checked out.
+and `--disc` is not given, or if the submodule is not checked out. `--disc` may point
+anywhere; that folder is only read too. After you replace, rename or move your dump,
+run the script again so `prepared_disc/` points at it (`--skip-generate` is enough).
 
 ## Updating
 
@@ -90,7 +101,12 @@ what changed. Your `saves/`, `settings.toml` and `keybinds.ini` are kept.
 - **CMake cannot find a compiler / Ninja**: you are not in the MINGW64 shell, or a
   package from step 2 is missing.
 - **Errors mentioning `\r` or "bad interpreter"**: the clone was made with CRLF line
-  endings. Clone again as in step 4.
+  endings (a global `core.autocrlf true`, e.g. from Git for Windows). Clone again as
+  in step 4, then also run
+  `git submodule foreach --recursive 'git config core.autocrlf false; git config core.eol lf'`
+  and `git submodule foreach --recursive 'git checkout -- .'`.
+- **"The game can't find the disc"** after moving or renaming your `.cue`/`.bin`:
+  rerun `python tools/build_local.py --skip-generate`.
 - **Out of memory while compiling**: `python tools/build_local.py --jobs 2`.
 - Anything else: `python tools/build_local.py --log build-log.txt` and open an issue
   with the log attached.

@@ -25,7 +25,8 @@ Bug reports and pull requests are welcome.
 - After changing `aot/overlays.json`, run the overlay gate in
   [docs/developing.md](docs/developing.md) before a full regenerate.
 - After changing a `[[code_patch]]` or its `guarded_words`, run
-  `python -I tools/check_code_patches.py --exe disc/files/GAME.EXE`.
+  `python -I tools/check_code_patches.py --exe prepared_disc/files/GAME.EXE`
+  (made with `extract_disc.py` and `rnc_unpack.py`, see docs/developing.md).
 - After changing the HUD plugins, run `tools/ws_msgbar_check.py`.
 - Framework changes go into the `psxrecomp` submodule as clean commits on
   `dbz-local`, exported to `patches/psxrecomp/` (see docs/developing.md).

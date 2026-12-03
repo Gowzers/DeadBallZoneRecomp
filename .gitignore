@@ -1,6 +1,10 @@
 # HARD RULE: nothing under disc/ is ever committed: the disc image and
-# everything extracted or derived from it (disc/files/, GAME.EXE, the boot EXE copy).
-/disc/
+# everything extracted or derived from it. Only the two placeholders are tracked.
+# prepared_disc/ holds what the build reads from the disc (boot EXE, cue copy).
+/disc/*
+!/disc/.gitkeep
+!/disc/README.txt
+/prepared_disc/
 
 # Scaffold .gitignore for a PSXRecomp game repository (New Project Layout).
 # Aligned with docs/ci/templates/game.gitignore.
@@ -27,8 +31,6 @@
 /bios/
 /isos/
 /saves/
-/prepared_disc/
-/disc/
 .settings/
 
 # Disc / image / memcard formats
@@ -68,6 +70,7 @@ settings.toml
 .vscode/
 *.user
 *.log
+build-log*.txt
 .DS_Store
 __pycache__/
 CMakeCache.txt

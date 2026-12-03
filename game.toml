@@ -5,8 +5,8 @@
 name = "DBZ Dead Ball Zone"
 id = "SLUS-00658"
 players = 2   # DBZ is 1-2 players (no multitap mode); 4 armed a multitap and broke pad 2
-exe = "disc/SLUS_006.58"
-disc = "disc/DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).cue"
+exe = "prepared_disc/SLUS_006.58"   # read from your disc by tools/build_local.py
+disc = "prepared_disc/DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).cue"
 load_address = "0x80010000"
 entry_pc = "0x80011904"
 text_size = "0x00010000"   # bounded: 0x80020000+ is an RNC-packed TIM, never code (docs/how-it-works.md)
@@ -19,7 +19,9 @@ required_disc_fps = ["149cd7a8348dca7acf73882666fa6185e239a870c2653bfb335e85d7bd
 
 # Digests are for data Track 01 (first BINARY FILE / TRACK 01).
 [prepare_disc]
-out_dir = "disc"
+# Never "disc": the player's dump is read-only. tools/build_local.py fills this folder
+# (boot files + a cue pointing at disc/<your .bin>) so generate never prepares the disc.
+out_dir = "prepared_disc"
 bin_name = "DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).bin"
 cue_name = "DBZ - Dead Ball Zone (USA) (En,Fr,De,Es,It).cue"
 boot_exe = "SLUS_006.58"

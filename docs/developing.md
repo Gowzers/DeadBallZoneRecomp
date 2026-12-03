@@ -16,12 +16,13 @@
 | `tools/` | Python tools (stdlib unless noted) |
 | `patches/psxrecomp/` | our framework patches (see below) |
 | `psxrecomp/` | the framework, a submodule on branch `dbz-local` |
-| `disc/` | your disc and files extracted from it: **never committed** |
+| `disc/` | your `.cue` and `.bin`, read-only (only `README.txt` and `.gitkeep` are tracked): **never committed** |
+| `prepared_disc/` | written by the build from your disc: boot files, a cue pointing at `disc/`, and files you extract for development: **never committed** |
 | `generated/` | translated game C: **never committed** |
 
 ## Rules
 
-- Nothing from `disc/` or `generated/` is ever committed, and no game data is pasted
+- Nothing from `disc/`, `prepared_disc/` or `generated/` is ever committed, and no game data is pasted
   into tracked files: no disassembly listings, hex dumps, screenshots or audio.
   Addresses, checksums and short notes about behaviour are fine.
 - Test runs use `tools/scripted_run.py`: fresh blank memory cards, background overlay
@@ -34,11 +35,11 @@
 | Tool | Purpose |
 |---|---|
 | `build_local.py` | verify, generate, compile ([building.md](building.md)) |
-| `extract_disc.py` | ISO9660 / CD-XA extractor: `python -I tools/extract_disc.py disc/<image>.bin disc/files` |
-| `rnc_unpack.py` | RNC ProPack method 2 unpacker (checks both CRCs): `GAME.PAK` → `disc/files/GAME.EXE` |
+| `extract_disc.py` | ISO9660 / CD-XA extractor: `python -I tools/extract_disc.py disc/<image>.bin prepared_disc/files` |
+| `rnc_unpack.py` | RNC ProPack method 2 unpacker (checks both CRCs): `python -I tools/rnc_unpack.py prepared_disc/files/DBZ/GAME.PAK prepared_disc/files/GAME.EXE` |
 | `psxexe.py`, `bios_calls.py`, `psyq_scan.py`, `psyq_to_project.py`, `disasm.py` | PS-X EXE headers, BIOS call thunks, PsyQ library detection, symbols, disassembly (rabbitizer) |
 | `sync_symbols.py` | `symbols.toml` → `psx_symbols.h` |
-| `check_code_patches.py` | the 30 fps lock's words in `game.toml` and `aot/overlays.json` agree (and are original, with `--exe disc/files/GAME.EXE`) |
+| `check_code_patches.py` | the 30 fps lock's words in `game.toml` and `aot/overlays.json` agree (and are original, with `--exe prepared_disc/files/GAME.EXE`, made by the two tools above) |
 | `scripted_run.py` | every test run: blank cards, input script, captures, debug server |
 | `dbgtrace.py`, `parity_diff.py` | traces, timing measurements and parity comparison over the debug server ([timing.md](timing.md)) |
 | `ds_refclock.py`, `ds_replay_pace.py` | the same measurements in DuckStation (GDB server) |

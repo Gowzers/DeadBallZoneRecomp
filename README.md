@@ -41,14 +41,20 @@ run one script. Full details and troubleshooting: [docs/building.md](docs/buildi
    git clone -c core.autocrlf=false -c core.eol=lf --recursive https://github.com/Gowzers/DeadBallZoneRecomp.git
    cd DeadBallZoneRecomp
    ```
-3. Put your `.cue` and `.bin` in the `disc/` folder.
+   The folder is now inside your MSYS2 home, e.g.
+   `C:\msys64\home\<your user name>\DeadBallZoneRecomp`. `explorer .` opens it in
+   Windows Explorer.
+3. Copy your `.cue` and `.bin` into its `disc` folder. The build only reads them: it
+   never changes, renames or adds anything there.
 4. Build:
    ```
    python tools/build_local.py
    ```
-   The script checks your disc, translates the game (a few minutes), compiles it and
-   prints where the game ended up: `build-release/Dead_Ball_Zone.exe`.
-5. Start `Dead_Ball_Zone.exe` (double-click works; it finds the disc in `disc/`).
+   The script checks your disc, translates the game, compiles it and prints where
+   the game ended up: `build-release/Dead_Ball_Zone.exe`. It takes a few minutes on a
+   recent desktop CPU, up to half an hour on an older 4-core one.
+5. Start `Dead_Ball_Zone.exe` (double-click works; it finds your disc in `disc/`). If
+   you later replace or rename your `.cue`/`.bin`, run step 4 again.
 
 ## Features
 

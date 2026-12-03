@@ -1,7 +1,8 @@
 # Running and settings
 
 Start `build-release/Dead_Ball_Zone.exe` (Linux: `build-release/Dead_Ball_Zone`). It
-finds the disc in `disc/`; another location: `--disc path/to/game.cue`. OpenBIOS
+finds your disc in `disc/` through `prepared_disc/`, which the build writes; another
+location: `--disc path/to/game.cue`. OpenBIOS
 boots straight into the game, which reaches the language menu after the intro videos.
 
 The game starts in borderless fullscreen. Alt+Return or Ctrl+F toggles it. Esc opens a
