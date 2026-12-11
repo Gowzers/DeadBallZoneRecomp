@@ -66,7 +66,7 @@ under ~5,000 (front end ~1,280, in-game ~1,250).
 
 ## The framework and our patches
 
-`psxrecomp/` is a fork of [PSXRecomp](https://github.com/mstan/psxrecomp)
+`psxrecomp/` is a fork of [PSXRecomp](https://github.com/RetroPortingToolKit/psxrecomp)
 at upstream `c6d850a`, plus the patches in `patches/psxrecomp/` on branch `dbz-local`:
 
 | Patch | Change |

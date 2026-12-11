@@ -4,7 +4,7 @@ Dead Ball Zone (PlayStation, 1998) as a native Windows game, built on your own P
 from your own disc. Unofficial fan project.
 
 This repository contains **no game code, no game data and no BIOS**. The game's
-three executables are translated to C by [PSXRecomp](https://github.com/mstan/psxrecomp)
+three executables are translated to C by [PSXRecomp](https://github.com/RetroPortingToolKit/psxrecomp)
 on your machine, from your disc, and compiled into a native program there. Nothing
 derived from the game is ever uploaded here.
 
@@ -131,7 +131,7 @@ cannot help you obtain a disc image, and issues asking for one are closed.
 
 ## Credits
 
-- [PSXRecomp](https://github.com/mstan/psxrecomp) by Matthew Stanley and
+- [PSXRecomp](https://github.com/RetroPortingToolKit/psxrecomp) by Matthew Stanley and
   contributors: the recompiler and runtime this port is built on.
 - [OpenBIOS](https://github.com/grumpycoders/pcsx-redux) by the PCSX-Redux authors.
 - [SDL](https://www.libsdl.org/) and the other libraries listed in
