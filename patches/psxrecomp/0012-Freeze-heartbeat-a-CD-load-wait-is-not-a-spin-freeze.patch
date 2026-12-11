@@ -1,0 +1,221 @@
+From f77294576ba31fb065d879b8b4d2218d38b34c9e Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:37:01 -0600
+Subject: [PATCH 12/12] Freeze heartbeat: a CD load wait is not a spin freeze
+
+A boot loader that reads a whole executable waits in a VSync loop while
+CD DMA fills RAM: current_func, last_store_pc and dirty_ram_insns stand
+still for seconds while frames advance, which the spin class confirms
+after two windows. Every launch then wrote a ~28 MB automatic dump
+(seen on DBZ: SLUS waits ~4 s at boot for its 1.6 MB front end).
+
+cdrom.c counts delivered data sectors (XA audio excluded; host-side, not
+guest state, not in snapshots). The heartbeat records the count per
+sample, and a spin is not confirmed when it moved during the confirm
+window, like the MDEC (video) exemption. A wait that stays pinned after
+the drive stops is still a spin. The heartbeat ring in dumps shows
+cd_sectors.
+
+Test: freeze_heartbeat_wedge_test scenario spin-cd-load (10 s load: no
+dump; 4 s pinned after it: kind 5); it fails without the veto.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/CMakeLists.txt                      |  2 +-
+ runtime/include/cdrom.h                     |  4 ++++
+ runtime/src/cdrom.c                         |  6 +++++
+ runtime/src/freeze_heartbeat.c              | 14 +++++++++--
+ runtime/tests/test_freeze_heartbeat_wedge.c | 26 +++++++++++++++++++++
+ 5 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index e75e97b1..a98fd423 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -2793,7 +2793,7 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
+             Threads::Threads ${CMAKE_DL_LIBS})
+     endif()
+     foreach(_scenario IN ITEMS
+-            spin-ends-only spin-wait-ends spin-real spin-video
++            spin-ends-only spin-wait-ends spin-real spin-video spin-cd-load
+             spin-pause-restarts budget-after-startup dump-at-frame
+             dump-at-frame-bad-value)
+         file(MAKE_DIRECTORY
+diff --git a/runtime/include/cdrom.h b/runtime/include/cdrom.h
+index 87ec5e19..49dbb185 100644
+--- a/runtime/include/cdrom.h
++++ b/runtime/include/cdrom.h
+@@ -173,6 +173,10 @@ typedef struct CdBurstRecord {
+ } CdBurstRecord;
+ int      cdrom_get_bursts(void *out, int max);
+ uint32_t cdrom_get_burst_total(void);
++/* Monotonic count of delivered data sectors (XA audio excluded). Host-side
++ * progress signal for the freeze heartbeat; safe to read from another thread
++ * (a torn or stale read only delays a spin verdict by one sample). */
++uint64_t cdrom_data_sectors_delivered(void);
+ 
+ /* True while a data-sector load is in progress (read stream active or a
+  * data sector delivered within the burst-gap window). XA streaming is never
+diff --git a/runtime/src/cdrom.c b/runtime/src/cdrom.c
+index 921b6e01..6bb6db1e 100644
+--- a/runtime/src/cdrom.c
++++ b/runtime/src/cdrom.c
+@@ -637,6 +637,10 @@ static int apply_read_speed(int delay) {
+ typedef CdBurstRecord CdBurst;       /* layout shared with cdrom.h consumers */
+ static CdBurst  s_bursts[CD_BURST_CAP];
+ static uint32_t s_burst_count = 0;   /* monotonic; slot = (count-1) % CAP */
++/* Data sectors delivered since start (XA audio excluded). Host-side only: no
++ * guest-visible state, not in snapshots. Read by the freeze heartbeat, which
++ * does not call a wait a spin while the drive keeps delivering data. */
++static volatile uint64_t s_data_sectors_delivered = 0;
+ 
+ static uint64_t host_ms(void) {
+ #ifdef _WIN32
+@@ -662,6 +666,7 @@ static void burst_note_sector(void) {
+     b->end_frame = f;
+     b->end_ms    = ms;
+     b->sectors++;
++    s_data_sectors_delivered++;
+     const CDROMWarmRoute *route = warm_route_current();
+     b->rate    = (uint32_t)(route ? route->rate : g_instant_max_per_frame);
+     b->divisor = (uint32_t)(s_warm_route_active ? 0
+@@ -679,6 +684,7 @@ int cdrom_get_bursts(void *out, int max) {
+     return n;
+ }
+ uint32_t cdrom_get_burst_total(void) { return s_burst_count; }
++uint64_t cdrom_data_sectors_delivered(void) { return s_data_sectors_delivered; }
+ 
+ static int sector_delay_cycles(void) {
+     /* PS1 CPU is 33.8688 MHz. CD-ROM sectors arrive at 75 Hz in 1x
+diff --git a/runtime/src/freeze_heartbeat.c b/runtime/src/freeze_heartbeat.c
+index 7cbb9b77..40273984 100644
+--- a/runtime/src/freeze_heartbeat.c
++++ b/runtime/src/freeze_heartbeat.c
+@@ -1,6 +1,7 @@
+ /* freeze_heartbeat.c — see header for rationale. */
+ 
+ #include "mdec.h"   /* mdec_recently_active: FMV parks the guest in BIOS MDEC code */
++#include "cdrom.h"  /* cdrom_data_sectors_delivered: a load wait is not a spin */
+ #include "psx_memory.h"
+ #include "freeze_heartbeat.h"
+ #include "video_telemetry.h"
+@@ -162,6 +163,7 @@ typedef struct {
+     uint16_t t1_count;        /* Timer1/RCnt1 counter — must advance if the wait is to complete */
+     uint64_t t1_irq_fired;    /* Timer1 IRQ-fire count — flat == RCnt IRQ never fires */
+     uint64_t gcp_seq;         /* guest_cycle_profile_total() at this tick */
++    uint64_t cd_sectors;      /* cdrom_data_sectors_delivered() at this tick */
+ } HbRingEntry;
+ static HbRingEntry s_ring[RING_CAP];
+ static uint32_t    s_ring_head = 0;
+@@ -668,7 +670,7 @@ static int freeze_dump_write(long long wall, uint64_t frame, uint64_t cyc,
+             "\"cur_fn\":\"0x%08X\",\"store_pc\":\"0x%08X\","
+             "\"i_stat\":\"0x%08X\",\"sio_stat\":\"0x%04X\","
+             "\"sio_ctrl\":\"0x%04X\",\"in_exc\":%u,\"mc_max\":%u,"
+-            "\"t1_count\":%u,\"t1_irq_fired\":%llu,"
++            "\"t1_count\":%u,\"t1_irq_fired\":%llu,\"cd_sectors\":%llu,"
+             "\"tcp_ms\":%llu}%s\n",
+             e->wall_clock,
+             (unsigned long long)e->frame_count,
+@@ -679,6 +681,7 @@ static int freeze_dump_write(long long wall, uint64_t frame, uint64_t cyc,
+             e->i_stat, (unsigned)e->sio_stat, (unsigned)e->sio_ctrl,
+             (unsigned)e->in_exception, (unsigned)e->mc_max_state,
+             (unsigned)e->t1_count, (unsigned long long)e->t1_irq_fired,
++            (unsigned long long)e->cd_sectors,
+             (unsigned long long)e->tcp_stall_ms,
+             (i + 1 < avail) ? "," : "");
+     }
+@@ -860,6 +863,7 @@ static void heartbeat_write(void) {
+       timers_get_debug(1, &_t1c, NULL, NULL, &_t1f);
+       re->t1_count = _t1c; re->t1_irq_fired = _t1f; }
+     re->gcp_seq = guest_cycle_profile_total();
++    re->cd_sectors = cdrom_data_sectors_delivered();
+     s_ring_head = (s_ring_head + 1) % RING_CAP;
+     if (s_ring_count < RING_CAP) s_ring_count++;
+ 
+@@ -939,6 +943,11 @@ static void heartbeat_write(void) {
+             uint64_t frames = frame >= first->frame_count ? frame-first->frame_count : 0;
+             if (mdec_recently_active((uint32_t)(frames > 0xfffffffeu ? 0xfffffffeu : frames)+1u))
+                 wedge_kind = 0;
++            /* A guest that waits in a VSync loop for a long CD read (a boot
++             * loader reading a whole executable) stores at one PC while DMA
++             * fills RAM. Delivered data sectors are progress: not a spin. */
++            else if (re->cd_sectors != first->cd_sectors)
++                wedge_kind = 0;
+         }
+     }
+ 
+@@ -1173,7 +1182,7 @@ static void heartbeat_write(void) {
+             "\"cur_fn\":\"0x%08X\",\"store_pc\":\"0x%08X\","
+             "\"i_stat\":\"0x%08X\",\"sio_stat\":\"0x%04X\","
+             "\"sio_ctrl\":\"0x%04X\",\"in_exc\":%u,\"mc_max\":%u,"
+-            "\"t1_count\":%u,\"t1_irq_fired\":%llu,"
++            "\"t1_count\":%u,\"t1_irq_fired\":%llu,\"cd_sectors\":%llu,"
+             "\"tcp_ms\":%llu}%s\n",
+             e->wall_clock,
+             (unsigned long long)e->frame_count,
+@@ -1184,6 +1193,7 @@ static void heartbeat_write(void) {
+             e->i_stat, (unsigned)e->sio_stat, (unsigned)e->sio_ctrl,
+             (unsigned)e->in_exception, (unsigned)e->mc_max_state,
+             (unsigned)e->t1_count, (unsigned long long)e->t1_irq_fired,
++            (unsigned long long)e->cd_sectors,
+             (unsigned long long)e->tcp_stall_ms,
+             (i + 1 < avail) ? "," : "");
+         if (m <= 0 || (size_t)(n + m) >= sizeof(buf)) break;
+diff --git a/runtime/tests/test_freeze_heartbeat_wedge.c b/runtime/tests/test_freeze_heartbeat_wedge.c
+index ee92a77f..9d555fe6 100644
+--- a/runtime/tests/test_freeze_heartbeat_wedge.c
++++ b/runtime/tests/test_freeze_heartbeat_wedge.c
+@@ -116,6 +116,11 @@ int mdec_recently_active(uint32_t within_frames) {
+     return s_frame_count - t_video_last_frame <= within_frames;
+ }
+ 
++/* A CD load: while it runs, every sample has new data sectors in it. */
++static int      t_cd_loading = 0;
++static uint64_t t_cd_sectors = 0;
++uint64_t cdrom_data_sectors_delivered(void) { return t_cd_sectors; }
++
+ /* ---- the test's own bookkeeping ---- */
+ static int failures = 0;
+ 
+@@ -187,6 +192,7 @@ static void sample(unsigned frames, uint32_t current_func, uint32_t store_pc,
+         t_video_seen = 1;
+         t_video_last_frame = s_frame_count;
+     }
++    if (t_cd_loading) t_cd_sectors += 15u;   /* 2x speed, 100 ms */
+     g_debug_current_func_addr = current_func;
+     g_debug_last_store_pc = store_pc;
+     g_dirty_ram_insns_run = dirty_insns;
+@@ -386,6 +392,25 @@ static void spin_video(void) {
+           "expected 1 of kind 5", t_dump_count, t_dumps[0].kind);
+ }
+ 
++/* A loader that waits in a VSync loop for a long read (DBZ's boot EXE reads
++ * its 1.6 MB front end) holds the three values while sectors arrive. That is
++ * no spin. A wait that stays pinned after the drive stops is one again. */
++static void spin_cd_load(void) {
++    moving(25, 6);
++    t_cd_loading = 1;
++    pinned(100, 6);
++    t_cd_loading = 0;
++    CHECK(t_dump_count == 0, "a 10 s CD load wrote %d dump(s)", t_dump_count);
++    pinned(38, 6);
++    CHECK(t_dump_count == 0,
++          "3.8 s after a load: %d dump(s), the first at sample %u; the spin "
++          "time still holds sectors", t_dump_count, t_dumps[0].sample);
++    pinned(2, 6);
++    CHECK(t_dump_count == 1 && t_dumps[0].kind == 5,
++          "a spin that goes on after a load: %d dump(s), kind %lld; "
++          "expected 1 of kind 5", t_dump_count, t_dumps[0].kind);
++}
++
+ /* A host pause (a menu, a rewind) starts the count again: the samples before
+  * it do not add to the samples after it. */
+ static void spin_pause_restarts(void) {
+@@ -416,6 +441,7 @@ int main(int argc, char **argv) {
+         {"spin-wait-ends", spin_wait_ends},
+         {"spin-real", spin_real},
+         {"spin-video", spin_video},
++        {"spin-cd-load", spin_cd_load},
+         {"spin-pause-restarts", spin_pause_restarts},
+     };
+     const char *wanted = argc > 1 ? argv[1] : "";

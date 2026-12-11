@@ -59,7 +59,10 @@ CHILD_ENV = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
 
 class Log:
     def __init__(self, path):
-        self.f = open(path, "w", encoding="utf-8", newline="\n") if path else None
+        self.f = None
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            self.f = open(path, "w", encoding="utf-8", newline="\n")
 
     def say(self, msg):
         print(msg, flush=True)

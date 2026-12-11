@@ -26,10 +26,23 @@ derived from the game is ever uploaded here.
 - About **3 GB** of free disk space for the build.
 - No BIOS dump: the port runs on the free [OpenBIOS](https://github.com/grumpycoders/pcsx-redux).
 
-## Build it yourself (Phase 1: source release)
+## Easy build (Windows)
 
-A one-click builder is planned. For now you install a compiler toolchain once and
-run one script. Full details and troubleshooting: [docs/building.md](docs/building.md).
+1. Download `DeadBallZoneRecomp-v<version>-windows.zip` from
+   [Releases](https://github.com/Gowzers/DeadBallZoneRecomp/releases), right-click
+   it → Properties → **Unblock**, and extract it to a short folder such as
+   `C:\Games\DeadBallZoneRecomp`.
+2. Double-click **`Build.bat`**, pick your `.cue` when asked, and wait.
+3. Start the game from the **Dead Ball Zone** shortcut on your desktop.
+
+No admin rights; the first run downloads a private copy of the compiler (~0.35 GB) and
+needs about 5 GB of free space. Details, updates and how to remove it:
+[docs/builder.md](docs/builder.md).
+
+## Build it yourself (manual)
+
+For developers, or if you prefer doing it by hand: install the compiler toolchain once
+and run one script. Full details and troubleshooting: [docs/building.md](docs/building.md).
 
 1. Install [MSYS2](https://www.msys2.org/). In the **MSYS2 MSYS** shell run
    `pacman -Syu` (twice, until nothing is left to update), then:

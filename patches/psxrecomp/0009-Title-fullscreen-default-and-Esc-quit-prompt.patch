@@ -1,7 +1,7 @@
 From c795897ef2cf0c649a059a7b5329f52136c4bb05 Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 09/11] Title fullscreen default and Esc quit prompt
+Subject: [PATCH 09/12] Title fullscreen default and Esc quit prompt
 
 [video] fullscreen = 0|1|2 in game.toml declares the title's default window
 mode (like window_width); settings.toml [video] fullscreen still overrides

@@ -71,6 +71,8 @@ settings.toml
 *.user
 *.log
 build-log*.txt
+# one-click builder logs (Build.bat)
+/logs/
 .DS_Store
 __pycache__/
 CMakeCache.txt

@@ -1,7 +1,7 @@
 From 30737c807109896d1f447b3c12804824df747626 Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 06/11] Guarded title code patches: [[code_patch]] at run time,
+Subject: [PATCH 06/12] Guarded title code patches: [[code_patch]] at run time,
  guarded_words for AOT
 
 Titles can declare word patches for code that reaches RAM at run time (an

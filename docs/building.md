@@ -1,5 +1,8 @@
 # Building
 
+The easiest way on Windows is the one-click builder: [builder.md](builder.md).
+This page is the manual build it automates.
+
 The build has three stages, all run by `tools/build_local.py`:
 
 1. **Verify** the disc (`psxrecomp_cli.py verify-disc`): size, MD5, SHA-1 and CRC32

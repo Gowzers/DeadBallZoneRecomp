@@ -1,7 +1,7 @@
 From 7db285610816246842476831754de190f9464a80 Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 03/11] runtime: PSX_AUDIO_BUFFER_REPORT enables the
+Subject: [PATCH 03/12] runtime: PSX_AUDIO_BUFFER_REPORT enables the
  audio-buffer diagnostics line
 
 The per-second audio-buffer line (bridge fill, underruns, overflow drops)

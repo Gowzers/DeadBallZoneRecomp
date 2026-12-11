@@ -1,7 +1,7 @@
 From 10903887f29e8dd8437826cef0ac7935249cdf1d Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 08/11] Reveal-edge quads: admit Gouraud quads (GP0 0x38-0x3B)
+Subject: [PATCH 08/12] Reveal-edge quads: admit Gouraud quads (GP0 0x38-0x3B)
 
 A title-tagged axis-aligned Gouraud quad whose outer vertical boundary
 reaches the canonical display edge now grows into the native-wide reveal,

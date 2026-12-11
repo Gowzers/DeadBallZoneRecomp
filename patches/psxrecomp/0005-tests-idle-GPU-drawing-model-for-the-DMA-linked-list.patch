@@ -1,7 +1,7 @@
 From 6fbecd71e7c9987472236da19a9e628be5bd376d Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 05/11] tests: idle GPU drawing model for the DMA linked-list
+Subject: [PATCH 05/12] tests: idle GPU drawing model for the DMA linked-list
  fixture
 
 The GPU drawing-time model (runtime: model GPU drawing time) made dma.c ask

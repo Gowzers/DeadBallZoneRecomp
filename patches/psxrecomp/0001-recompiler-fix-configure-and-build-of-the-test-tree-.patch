@@ -1,7 +1,7 @@
 From 14e341df0e50d6f1d0111730057b663d064f764c Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 01/11] recompiler: fix configure and build of the test tree on
+Subject: [PATCH 01/12] recompiler: fix configure and build of the test tree on
  Linux
 
 - Register tools/tests/test_audited_region_cache.py and

@@ -1,7 +1,7 @@
 From 85420f806962a6f0640b446fcc510c4e62eb3ceb Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 02/11] AOT prepared files: add the rnc_propack method (RNC
+Subject: [PATCH 02/12] AOT prepared files: add the rnc_propack method (RNC
  ProPack method 2)
 
 Many titles ship their executable or overlays RNC-packed. tools/rnc_propack.py

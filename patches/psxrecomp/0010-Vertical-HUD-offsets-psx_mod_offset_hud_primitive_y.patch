@@ -1,7 +1,7 @@
 From c6132804c873345f7195d56d09f4f1330dbc51a0 Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 10/11] Vertical HUD offsets: psx_mod_offset_hud_primitive_y
+Subject: [PATCH 10/12] Vertical HUD offsets: psx_mod_offset_hud_primitive_y
 
 A title plugin can move an owned screen-space packet vertically when it is
 drawn: equal offsets translate any drawing packet (except a polyline),

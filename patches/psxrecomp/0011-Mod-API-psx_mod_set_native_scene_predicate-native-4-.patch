@@ -1,7 +1,7 @@
 From 5fe820cedaf6ad2b51872896b635b235bc02f7ca Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 11/11] Mod API: psx_mod_set_native_scene_predicate (native 4:3
+Subject: [PATCH 11/12] Mod API: psx_mod_set_native_scene_predicate (native 4:3
  veto)
 
 Expose the existing internal native-scene veto to title plugins: a

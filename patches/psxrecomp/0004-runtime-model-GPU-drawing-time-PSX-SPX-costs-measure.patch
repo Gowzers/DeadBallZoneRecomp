@@ -1,7 +1,7 @@
 From 5dccb423049c90fb8ba1a848d3d6c1599f2157a4 Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 04/11] runtime: model GPU drawing time (PSX-SPX costs,
+Subject: [PATCH 04/12] runtime: model GPU drawing time (PSX-SPX costs,
  measured terms)
 
 Each accepted GP0 command now advances a GPU busy-until time, so guest code

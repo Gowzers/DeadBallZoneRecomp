@@ -1,7 +1,7 @@
 From eac510b83adb952c030b202ca1a39de98b057ddb Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 21:58:54 -0600
-Subject: [PATCH 07/11] Add [widescreen.cull] blez_sites
+Subject: [PATCH 07/12] Add [widescreen.cull] blez_sites
 
 A generic explicit cull-site kind for point tests whose left edge is
 `blez SX, offscreen` (on screen only from x = 1), followed by an slt against a
