@@ -1,7 +1,7 @@
 From f77294576ba31fb065d879b8b4d2218d38b34c9e Mon Sep 17 00:00:00 2001
 From: Gowzers <44707625+Gowzers@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 18:37:01 -0600
-Subject: [PATCH 12/12] Freeze heartbeat: a CD load wait is not a spin freeze
+Subject: [PATCH 12/14] Freeze heartbeat: a CD load wait is not a spin freeze
 
 A boot loader that reads a whole executable waits in a VSync loop while
 CD DMA fills RAM: current_func, last_store_pc and dirty_ram_insns stand

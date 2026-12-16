@@ -1,0 +1,31 @@
+From 114021a12a9ce2db35d803a638f72249a4b12729 Mon Sep 17 00:00:00 2001
+From: Gowzers <44707625+Gowzers@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:04:12 -0600
+Subject: [PATCH 14/14] Read the generated-sources list as UTF-8
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+check_generated_sources.cmake read psx-runtime_generated_sources.txt with
+file(STRINGS) and no ENCODING. Without it CMake treats every byte >= 0x80 as a
+separator, so each absolute path in a project folder with a non-ASCII
+character (e.g. C:/Jeux/Équipe test/...) was cut at that character, every
+generated source looked missing, and the build stopped with 'Recompiled game
+code is MISSING'. The list is written by CMake itself, in UTF-8.
+---
+ runtime/check_generated_sources.cmake | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/runtime/check_generated_sources.cmake b/runtime/check_generated_sources.cmake
+index 9a922e36..f3b13b02 100644
+--- a/runtime/check_generated_sources.cmake
++++ b/runtime/check_generated_sources.cmake
+@@ -24,7 +24,7 @@ if(DEFINED SOURCES_FILE AND SOURCES_FILE)
+             "check_generated_sources.cmake: SOURCES_FILE does not exist:\n"
+             "  ${SOURCES_FILE}")
+     endif()
+-    file(STRINGS "${SOURCES_FILE}" _sources)
++    file(STRINGS "${SOURCES_FILE}" _sources ENCODING UTF-8)
+ elseif(DEFINED SOURCES)
+     set(_sources ${SOURCES})
+ else()

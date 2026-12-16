@@ -1,0 +1,8 @@
+{
+ "psxrecomp": "708a3069 (708a30694c158185aad28bf77d9787ba85dd5863)",
+ "functions": {
+  "cmd_rebuild": "3ed349f8c3bf4b44b98a4f9e42c926c5f70de88bdedb8058258a79dcb50db3a8",
+  "_cmake_configure": "e2765f42ca239660bdc6aba0b95b5c8a6c39680f0eda5b012b92fa529811c73d",
+  "_cmake_build": "a3d01159ece095c2c68c4d2795496d4dd8b97750767fb3199733935d5dc7fd4f"
+ }
+}

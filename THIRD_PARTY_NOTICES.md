@@ -22,6 +22,9 @@ others. The full list, with notices, is the framework's
 the build stages are in `psxrecomp/runtime/licenses/`. Keep them with any copy of the
 built game you pass on.
 
+The release ZIP also carries libwebp's unmodified source archive (BSD-3-Clause) in
+`psxrecomp/third_party/`, so the build downloads nothing but the compiler toolchain.
+
 ## References (no code or values taken)
 
 - [PSX-SPX](https://problemkaputt.de/psx-spx.htm) by Martin Korth: hardware

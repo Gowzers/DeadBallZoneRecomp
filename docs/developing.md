@@ -12,6 +12,7 @@
 | `mods/preloaded/` | the mod packages that enable the plugins |
 | `assets/` | icon, default key bindings |
 | `cmake/` | small build helpers |
+| `launcher/` | `DeadBallZone.exe`, the player's program (Win32 C, standalone CMake project; [builder.md](builder.md)) |
 | `tests/input_scripts/` | scripted inputs for reproducible runs |
 | `tools/` | Python tools (stdlib unless noted) |
 | `patches/psxrecomp/` | our framework patches (see below) |
@@ -35,6 +36,8 @@
 | Tool | Purpose |
 |---|---|
 | `build_local.py` | verify, generate, compile ([building.md](building.md)) |
+| `check_build_args.py` | `build_local.py`'s CMake configure arguments still match the framework's `rebuild`; run by `tools/git-hooks/pre-commit` when the `psxrecomp` pin changes (`git config core.hooksPath tools/git-hooks`) |
+| `measure_build.py` | wall time, CPU time and peak memory of a command (configure, build) |
 | `extract_disc.py` | ISO9660 / CD-XA extractor: `python -I tools/extract_disc.py disc/<image>.bin prepared_disc/files` |
 | `rnc_unpack.py` | RNC ProPack method 2 unpacker (checks both CRCs): `python -I tools/rnc_unpack.py prepared_disc/files/DBZ/GAME.PAK prepared_disc/files/GAME.EXE` |
 | `psxexe.py`, `bios_calls.py`, `psyq_scan.py`, `psyq_to_project.py`, `disasm.py` | PS-X EXE headers, BIOS call thunks, PsyQ library detection, symbols, disassembly (rabbitizer) |

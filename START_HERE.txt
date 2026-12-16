@@ -1,10 +1,13 @@
 Dead Ball Zone Recompiled - build the game from your own disc (Windows)
 
 1. Before extracting the ZIP: right-click it > Properties > tick "Unblock" > OK.
-2. Extract it to a short folder without spaces, e.g. C:\Games\DeadBallZoneRecomp.
-3. Double-click Build.bat and follow the window. You need your .cue and .bin
-   (USA disc SLUS-00658), about 5 GB of free disk space and an internet connection.
+2. Extract it to a folder on this PC, e.g. C:\Games\DeadBallZoneRecomp (not on a
+   network share, in Program Files or OneDrive; keep the path short).
+3. Double-click DeadBallZone.exe, pick your .cue (USA disc SLUS-00658, with its
+   .bin next to it) or a .chd made from it, click "Build the game", then "Play". You need about 2 GB of
+   free disk space and an internet connection for the first build.
 
-The first run downloads a private copy of the compiler (MSYS2, ~0.35 GB) and takes
-11-15 minutes on a fast PC, longer on slower ones. Help, updates and how to
-remove everything: docs/builder.md.
+The first build downloads the build tools (210 MB, once) and then takes about 2 minutes
+on a fast PC, longer on slower ones. Afterwards DeadBallZone.exe starts the game at once;
+hold Shift while starting it to build again. Help, updates and how to remove
+everything: docs/builder.md.

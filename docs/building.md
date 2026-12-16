@@ -1,7 +1,8 @@
 # Building
 
-The easiest way on Windows is the one-click builder: [builder.md](builder.md).
-This page is the manual build it automates.
+The easiest way on Windows is `DeadBallZone.exe` from the release ZIP:
+[builder.md](builder.md). It runs the same `tools/build_local.py` with a pinned Clang
+toolchain (the `cmake-clang-v1` pack) instead of MSYS2. This page is the manual build.
 
 The build has three stages, all run by `tools/build_local.py`:
 
@@ -10,7 +11,9 @@ The build has three stages, all run by `tools/build_local.py`:
 2. **Prepare**: reads the boot executable (`SLUS_006.58`) and `SYSTEM.CNF` from your
    disc into `prepared_disc/`, and writes `prepared_disc/<name>.cue`, a copy of your
    cue whose `FILE` line points back at your `.bin` in `disc/`. The game finds your
-   disc through it. **`disc/` is only read**: nothing there is created, renamed or
+   disc through it. A `.chd` is checked by its decoded data track and unpacked once
+   into `prepared_disc/` as the Redump `.bin` (generate reads raw sectors); picking a
+   `.cue` again deletes that copy. **`disc/` is only read**: nothing there is created, renamed or
    rewritten, so your dump stays exactly as you copied it.
 3. **Generate** (`psxrecomp_cli.py generate`): builds the recompiler, translates the
    boot executable to C, unpacks `GAME.PAK` (RNC ProPack) and
@@ -44,8 +47,8 @@ Ninja 1.13, Python 3.14.
    If you cloned without `--recursive`: `git submodule update --init --recursive`.
    The clone is in your MSYS2 home folder, e.g.
    `C:\msys64\home\<your user name>\DeadBallZoneRecomp`; `explorer .` opens it.
-5. Copy your `.cue` and `.bin` into the `disc` folder (it holds a `README.txt`; leave
-   it there or delete it, the build ignores it).
+5. Copy your `.cue` and `.bin` (or a `.chd` made from them) into the `disc` folder (it
+   holds a `README.txt`; leave it there or delete it, the build ignores it).
 6. `python tools/build_local.py`
 
 About 4 minutes on a 28-thread desktop (verify 1 s, generate 40 s, configure 1 min,
@@ -74,18 +77,22 @@ sound. Then: `python3 tools/build_local.py`.
 
 | Option | Meaning |
 |---|---|
-| `--disc PATH` | the `.cue` to use (default: the only `.cue` in `disc/`) |
+| `--disc PATH` | the `.cue` or `.chd` to use (default: the only one in `disc/`) |
 | `--build-dir DIR` | build tree (default `build-release`) |
 | `--debug-tools` | also enable the runtime's TCP debug server (for `tools/dbgtrace.py`) |
 | `--jobs N` | parallel compile jobs (default: Ninja's choice) |
 | `--log FILE` | copy everything the build prints into FILE (attach it to bug reports) |
 | `--skip-generate` | reuse an existing `generated/` (after changing only `src/` or config) |
+| `--toolchain DIR` | use an unpacked `cmake-clang-v1` pack (its Clang, CMake, Ninja, SDL3, zlib) with a minimal PATH (Windows; what `DeadBallZone.exe` does) |
+| `--progress` | print only `progress <0..1> <step>` lines (detail goes to `--log`); for `DeadBallZone.exe` |
+| `--build-id ID`, `--force` | write a build stamp (`<build dir>/dbz-build-stamp.txt`) and, with `--progress`, skip the build when ID and disc match it; `--force` builds anyway |
 
 The script never downloads a compiler: it uses the CMake, Ninja and C/C++ compiler on
-your PATH. It refuses to run if `disc/` is missing, if more than one `.cue` is there
-and `--disc` is not given, or if the submodule is not checked out. `--disc` may point
-anywhere; that folder is only read too. After you replace, rename or move your dump,
-run the script again so `prepared_disc/` points at it (`--skip-generate` is enough).
+your PATH (or the pack given with `--toolchain`). It refuses to run if `disc/` is
+missing, if more than one `.cue`/`.chd` is there and `--disc` is not given, or if the
+submodule is not checked out. `--disc` may point anywhere; that folder is only read
+too. After you replace, rename or move your dump, run the script again so
+`prepared_disc/` points at it (`--skip-generate` is enough).
 
 ## Updating
 

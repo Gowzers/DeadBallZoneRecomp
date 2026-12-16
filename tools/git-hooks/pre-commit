@@ -1,0 +1,14 @@
+#!/bin/sh
+# Enabled with: git config core.hooksPath tools/git-hooks
+# When a commit changes the psxrecomp pin (the gitlink), check that tools/build_local.py
+# still configures CMake as the framework's `rebuild` does (tools/check_build_args.py).
+if git diff --cached --name-only | grep -qx 'psxrecomp'; then
+    py=python3
+    command -v "$py" >/dev/null 2>&1 || py=python
+    echo "pre-commit: psxrecomp pin changed; running tools/check_build_args.py"
+    "$py" -I tools/check_build_args.py || {
+        echo "pre-commit: build arguments not checked against the new pin (see above)."
+        exit 1
+    }
+fi
+exit 0

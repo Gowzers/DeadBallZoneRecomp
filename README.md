@@ -11,7 +11,8 @@ derived from the game is ever uploaded here.
 ## What you need
 
 - The **USA disc, `SLUS-00658`**, as a `.cue` + `.bin` dump (Redump: "DBZ - Dead Ball
-  Zone (USA) (En,Fr,De,Es,It)"). Only this exact dump is accepted:
+  Zone (USA) (En,Fr,De,Es,It)"), or a `.chd` made from it. Only this exact dump is
+  accepted:
 
   | Data track (`.bin`) | |
   |---|---|
@@ -19,25 +20,40 @@ derived from the game is ever uploaded here.
   | SHA-1 | `a6a675c79dd6cc6020b721add89bcbe4bb1dc2d5` |
   | SHA-256 | `f9d6f9a03b004bc05396593025671869ac55d301e186bb44fcd8dd1630d4fe1a` |
 
+  A `.chd` made from that dump with `chdman createcd` works too: the build checks the
+  data track inside it. A `.chd` made from an `.iso` doesn't (an `.iso` has lost data
+  the game needs).
+
   Other regions, cooked `.iso` files (they lose the XA audio and video sectors) and
   modified images are refused.
 - **Windows 10/11 x64** with a GPU and current OpenGL drivers. Linux works as a
   source build (see [docs/building.md](docs/building.md)), but Windows is the target.
-- About **3 GB** of free disk space for the build.
+- About **2 GB** of free disk space (build tools and build), and an internet
+  connection for the first build.
 - No BIOS dump: the port runs on the free [OpenBIOS](https://github.com/grumpycoders/pcsx-redux).
 
 ## Easy build (Windows)
 
-1. Download `DeadBallZoneRecomp-v<version>-windows.zip` from
+1. Download `DeadBallZoneRecomp-v<version>-Windows-x64.zip` from
    [Releases](https://github.com/Gowzers/DeadBallZoneRecomp/releases), right-click
    it → Properties → **Unblock**, and extract it to a short folder such as
    `C:\Games\DeadBallZoneRecomp`.
-2. Double-click **`Build.bat`**, pick your `.cue` when asked, and wait.
-3. Start the game from the **Dead Ball Zone** shortcut on your desktop.
+2. Double-click **`DeadBallZone.exe`**, pick your `.cue` (or `.chd`), click **Build the game** and
+   wait (about 2 minutes after the 210 MB download on a fast PC, longer on an older one).
+3. Click **Play**. From then on, `DeadBallZone.exe` starts the game directly; hold
+   **Shift** while starting it to build again or use another disc.
 
-No admin rights; the first run downloads a private copy of the compiler (~0.35 GB) and
-needs about 5 GB of free space. Details, updates and how to remove it:
-[docs/builder.md](docs/builder.md).
+No admin rights. The first build downloads a private copy of the build tools (210 MB,
+once). Details, updates and how to remove it: [docs/builder.md](docs/builder.md).
+
+### With RecompLauncher
+
+The release carries a `recomplauncher.json`, so
+[RecompLauncher](https://recomplauncher.com) sets the game up by itself: pick your
+`.cue` (or `.chd`) on its setup screen and it runs the same build (`DeadBallZone.exe
+--prepare`), then Play starts the game. Everything the game writes (build, memory cards,
+settings, logs) goes into the game's `recompdata` folder, which RecompLauncher backs up.
+Windows only: there is no Linux or macOS build yet.
 
 ## Build it yourself (manual)
 
@@ -57,7 +73,7 @@ and run one script. Full details and troubleshooting: [docs/building.md](docs/bu
    The folder is now inside your MSYS2 home, e.g.
    `C:\msys64\home\<your user name>\DeadBallZoneRecomp`. `explorer .` opens it in
    Windows Explorer.
-3. Copy your `.cue` and `.bin` into its `disc` folder. The build only reads them: it
+3. Copy your `.cue` and `.bin` (or your `.chd`) into its `disc` folder. The build only reads them: it
    never changes, renames or adds anything there.
 4. Build:
    ```
@@ -67,7 +83,7 @@ and run one script. Full details and troubleshooting: [docs/building.md](docs/bu
    the game ended up: `build-release/Dead_Ball_Zone.exe`. It takes a few minutes on a
    recent desktop CPU, up to half an hour on an older 4-core one.
 5. Start `Dead_Ball_Zone.exe` (double-click works; it finds your disc in `disc/`). If
-   you later replace or rename your `.cue`/`.bin`, run step 4 again.
+   you later replace or rename your disc files, run step 4 again.
 
 ## Features
 
@@ -101,12 +117,13 @@ the second is player 2. Hotkeys and rebinding: [docs/running.md](docs/running.md
 
 ## Troubleshooting
 
-- **"Unsupported disc image"** or the build stops at the disc check: the dump is not
+- **"Wrong file"** or the build stops at the disc check: the dump is not
   the USA `SLUS-00658` Redump image (other region, a patched or modified image, a bad
   dump, or a cooked `.iso`). The checksums above tell you which.
-- **The build fails**: rerun it with `python tools/build_local.py --log build-log.txt`
-  and attach `build-log.txt` to an issue. It contains no disc data. Never attach
-  disc files or anything from `disc/` or `generated/`.
+- **The build fails**: attach the newest log from `logs\` (easy build) to an issue,
+  or rerun the manual build with `python tools/build_local.py --log build-log.txt`
+  and attach `build-log.txt`. Logs contain no disc data. Never attach disc files or
+  anything from `disc/` or `generated/`.
 - **Antivirus**: the game exe is compiled on your machine and is new to every scanner.
   Windows Defender may slow down its first start or flag it.
 

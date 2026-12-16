@@ -38,6 +38,15 @@ if(NOT IS_DIRECTORY "${PSX_PRELOADED_MODS}")
     set(PSX_PRELOADED_MODS "NONE")
 endif()
 
+# App icon: a private cover-art icon when present (assets/boxart/, made by
+# tools/make_icon.py; never exported), else the framework's generic icon. The
+# runtime also stages the psxrecomp.png beside it as the window icon.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/boxart/psxrecomp.ico")
+    set(DBZ_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/boxart/psxrecomp.ico")
+else()
+    set(DBZ_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/psxrecomp.ico")
+endif()
+
 psxrecomp_add_game_runtime(psx-runtime
     PRELOADED_MODS_DIR "${PSX_PRELOADED_MODS}"
     # ENABLE_NETPLAY_IF_PRESENT
@@ -47,7 +56,7 @@ psxrecomp_add_game_runtime(psx-runtime
     DEFAULT_GAME_CONFIG_PATH "game.toml"
     MAX_PLAYERS 2   # DBZ is 1-2 players, no multitap mode (game.toml players)
     # LAUNCHER_BOXART "${CMAKE_CURRENT_SOURCE_DIR}/launcher_assets/img/boxart.tga"
-    APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/psxrecomp.ico"
+    APP_ICON "${DBZ_APP_ICON}"
     # Committed game C (psxrecomp_cli.py generate; git add generated). Release
     # CI configures with -DPSXRECOMP_REQUIRE_GAME_C=ON so a checkout without
     # it fails instead of building a setup host.

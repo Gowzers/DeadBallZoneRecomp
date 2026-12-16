@@ -1,0 +1,28 @@
+#include <windows.h>
+#include "dbz_version.h"
+
+1 ICON DBZ_ICON_FILE
+1 RT_MANIFEST "dbz_launcher.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION DBZ_VERSION_COMMAS
+PRODUCTVERSION DBZ_VERSION_COMMAS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Dead Ball Zone Recompiled: build from your disc, then play"
+      VALUE "ProductName", "Dead Ball Zone Recompiled"
+      VALUE "OriginalFilename", "DeadBallZone.exe"
+      VALUE "FileVersion", DBZ_VERSION_STR
+      VALUE "ProductVersion", DBZ_VERSION_STR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
