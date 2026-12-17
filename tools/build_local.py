@@ -343,6 +343,9 @@ def find_disc(arg):
         suffix = d.suffix.lower()
         if suffix == ".bin" and d.with_suffix(".cue").is_file():
             d = d.with_suffix(".cue")       # a .bin with its .cue beside it: use the .cue
+        elif suffix == ".bin":
+            raise WrongInput(f"{d.name} has no .cue beside it. Keep the .cue of your dump "
+                             "(same name, ending in .cue) in the same folder as the .bin.")
         elif suffix not in (".cue", ".chd"):
             raise WrongInput(f"{d.name} is not a .cue or .chd file. Pick the .cue file of a "
                              "Redump .cue + .bin dump of the USA disc (SLUS-00658), or a "

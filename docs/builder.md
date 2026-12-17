@@ -120,7 +120,8 @@ The window shows the reason and the last lines of the failing step. The full log
 | Message | What to do |
 |---|---|
 | Wrong file: … is not the USA Redump dump … | only the USA `SLUS-00658` Redump dump works; the message says what didn't match |
-| Wrong file: … is not a .cue or .chd file | pick the `.cue` (not the `.bin` or an `.iso`), or a `.chd` |
+| Wrong file: … is not a .cue or .chd file | pick the `.cue` (not an `.iso`), or a `.chd` |
+| Wrong file: … has no .cue beside it | a `.bin` is used through its `.cue`: keep both in the same folder, with the same name |
 | Wrong file: … can't be used … not from an .iso | the `.chd` was made from an `.iso`: make it from the Redump `.cue` + `.bin`, or pick the `.cue` |
 | Downloading the build tools failed | check the internet connection, then build again |
 | The build tools download is damaged | build again; it downloads them anew |

@@ -50,8 +50,10 @@ once). Details, updates and how to remove it: [docs/builder.md](docs/builder.md)
 
 The release carries a `recomplauncher.json`, so
 [RecompLauncher](https://recomplauncher.com) sets the game up by itself: pick your
-`.cue` (or `.chd`) on its setup screen and it runs the same build (`DeadBallZone.exe
---prepare`), then Play starts the game. Everything the game writes (build, memory cards,
+`.bin` (its `.cue` beside it) on its setup screen and it checks it against the Redump
+dump ("Matches the verified USA (Redump) disc"); the `.cue` or a `.chd` works too, without
+that check. It runs the same build (`DeadBallZone.exe --prepare`), then Play starts the
+game. Everything the game writes (build, memory cards,
 settings, logs) goes into the game's `recompdata` folder, which RecompLauncher backs up.
 Windows only: there is no Linux or macOS build yet.
 

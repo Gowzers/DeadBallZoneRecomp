@@ -17,6 +17,8 @@
  *                                         memory cards and settings from an older version
  *                                         (the window offers the same when this folder has
  *                                         no cards; never under RecompLauncher)
+ * A --disc=<.bin> with its .cue beside it (same name) means that .cue: RecompLauncher
+ * passes the .bin when the input's label doesn't name the .cue, and hashes it for `dumps`.
  * Options: --data=<dir> (or RECOMPLAUNCHER_DATA): one folder for everything this program
  * and the game write: toolchain and compile cache in <dir>\cache, logs in <dir>\logs, the
  * build (with the game's settings.toml, keybinds.ini, mods\state.toml) in <dir>\build,
@@ -136,6 +138,17 @@ static int file_stat(const wchar_t *p, unsigned long long *size, unsigned long l
 
 static void full_path(const wchar_t *in, wchar_t *out) {
     if (!GetFullPathNameW(in, MAX_PATH, out, NULL)) wcsncpy(out, in, MAX_PATH - 1);
+}
+
+/* A .bin with its .cue beside it (same name, as in a Redump dump) stands for that .cue:
+ * the build, its stamp and the game all take the .cue. As tools/build_local.py does. */
+static void bin_to_cue(wchar_t *disc) {
+    size_t n = wcslen(disc);
+    if (n < 5 || _wcsicmp(disc + n - 4, L".bin")) return;
+    wchar_t cue[MAX_PATH];
+    wcscpy(cue, disc);
+    wcscpy(cue + n - 4, L".cue");
+    if (file_exists(cue)) wcscpy(disc, cue);
 }
 
 /* Read a small UTF-8 text file into a wide string (caller frees). */
@@ -1142,6 +1155,7 @@ static void start_build(HWND hwnd) {
     }
     GetWindowTextW(g_edit, g_disc, MAX_PATH);
     trim(g_disc);
+    bin_to_cue(g_disc);
     if (!g_disc[0]) {
         MessageBoxW(hwnd, L"Pick the .cue or .chd file of your Dead Ball Zone (USA) disc first.",
                     APP_TITLE, MB_ICONINFORMATION);
@@ -1459,6 +1473,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
         else break;
     }
     first_game_arg = i;
+    bin_to_cue(g_disc);
     g_job = new_kill_job();
 
     if (help) {
